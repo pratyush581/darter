@@ -678,7 +678,7 @@ fn io_uring_available() -> bool {
 }
 
 #[pymodule]
-#[pyo3(name = "darter._core")]
+#[pyo3(name = "_core")]
 fn darter_core_module(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<CoreServer>()?;
     module.add_class::<PyRequest>()?;
