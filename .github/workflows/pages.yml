@@ -24,10 +24,6 @@ jobs:
           python-version: "3.12"
       - name: Install docs dependencies
         run: pip install -r requirements-docs.txt
-      - name: Configure GitHub Pages
-        uses: actions/configure-pages@v5
-        with:
-          enablement: true
       - name: Build docs
         run: mkdocs build
       - uses: actions/upload-pages-artifact@v3
@@ -36,6 +32,7 @@ jobs:
 
   deploy:
     needs: build
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

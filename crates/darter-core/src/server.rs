@@ -373,7 +373,7 @@ async fn handle_connection(
 
         match router.resolve(&head.method, decoded_path.clone()) {
             Resolution::NotFound => {
-                let mut response = Response::new(404).json("{\"error\":\"Not Found\"}".into());
+                let mut response = Response::new(404).json("{\"error\":\"Not Found\"}");
                 http1::write_response(&mut writer, &mut response, false, head_only).await?;
                 return Ok(());
             }
@@ -386,7 +386,7 @@ async fn handle_connection(
                 } else {
                     let mut response = Response::new(405)
                         .with_header("allow", &allow)
-                        .json("{\"error\":\"Method Not Allowed\"}".into());
+                        .json("{\"error\":\"Method Not Allowed\"}");
                     http1::write_response(&mut writer, &mut response, false, head_only).await?;
                     return Ok(());
                 }
@@ -394,7 +394,7 @@ async fn handle_connection(
             Resolution::MatchWs(ws_handler, params) => {
                 if !ws::is_upgrade(&head.headers) {
                     let mut response =
-                        Response::new(400).json("{\"error\":\"expected websocket upgrade\"}".into());
+                        Response::new(400).json("{\"error\":\"expected websocket upgrade\"}");
                     http1::write_response(&mut writer, &mut response, false, false).await?;
                     return Ok(());
                 }

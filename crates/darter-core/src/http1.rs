@@ -5,7 +5,7 @@ use std::io;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::types::{Body, HeaderList, Request, Response};
+use crate::types::{Body, HeaderList, Response};
 
 #[derive(Debug, Clone)]
 pub struct HeadLimits {

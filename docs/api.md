@@ -20,6 +20,7 @@ darter.App(
     *,
     max_body: int = 1_048_576,
     log_level: str | None = None,
+    io_uring: bool = False,
 )
 ```
 
@@ -40,13 +41,13 @@ darter.App(
 | `has_rust_core()` | whether `darter._core` is importable |
 | `serve(host="127.0.0.1", port=8000, reuse_port=False)` | async, pure-Python engine; returns the asyncio server |
 | `run(host="127.0.0.1", port=8000, workers=1)` | blocking entry point; `workers > 1` runs the SO_REUSEPORT supervisor, otherwise one worker |
-| `run_single(host="127.0.0.1", port=8000, engine=None)` | one worker body: SO_REUSEPORT bind, serve, drain on SIGTERM |
+| `run_single(host="127.0.0.1", port=8000, engine=None)` | one worker body: SO_REUSEPORT bind, serve, drain on SIGTERM; `engine` is `"rust"` or `"python"` |
 | `drain(grace=10.0)` | stop accepting and wait (bounded) for in-flight connections |
 | `translate_error(exc)` | sync exception→`Response` mapping |
 
 Attributes: `router`, `providers`, `error_handlers`, `logger`, `shedder`,
-`sessions`, `scheduler`, `max_body`, `config`, `load_level`, `rooms` (set at
-serve time).
+`sessions`, `scheduler`, `max_body`, `config`, `load_level`, `io_uring`,
+`rooms` (set at serve time).
 
 ## Request
 
