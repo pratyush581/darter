@@ -18,7 +18,7 @@ import os
 import signal
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from .app import App
 
@@ -69,7 +69,9 @@ class Supervisor:
     # -- lifecycle ---------------------------------------------------------
     def start(self) -> None:
         """Spawns the first generation and starts the supervisor thread."""
-        self.workers = [self._spawn(0) for _ in range(self.size)]
+        self.workers = []
+        for _ in range(self.size):
+            self.workers.append(self._spawn(0))
         self.app.logger.info("supervisor_start", workers=self.size,
                              engine=self.engine, host=self.host, port=self.port)
         self._monitor = threading.Thread(target=self._monitor_loop,
@@ -133,7 +135,9 @@ class Supervisor:
         in-flight connections on the old workers finish and exit."""
         count = count or self.size
         self.generation += 1
-        successors = [self._spawn(self.generation) for _ in range(count)]
+        successors: list[Optional[_Worker]] = []
+        for _ in range(count):
+            successors.append(self._spawn(self.generation))
         time.sleep(settle)  # let the successors bind the port
         old = self.workers
         self.workers = successors
@@ -162,7 +166,7 @@ class Supervisor:
         self.stop(grace=10.0)
 
     # -- helpers -----------------------------------------------------------
-    def _await_exit(self, workers: list[Optional[_Worker]], grace: float) -> None:
+    def _await_exit(self, workers: Sequence[Optional[_Worker]], grace: float) -> None:
         deadline = time.monotonic() + grace
         while time.monotonic() < deadline:
             if all(w is None or w.process.exitcode is not None for w in workers):

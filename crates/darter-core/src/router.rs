@@ -189,7 +189,7 @@ impl Router {
                     if wanted == "HEAD" {
                         // HEAD falls through to the buffered GET path below
                         // (streaming a body to HEAD makes no sense)
-                        head_fallback = Some((index, params));
+                        head_fallback = Some((index, params.clone()));
                     } else if route.stream_body {
                         return Resolution::MatchStream(
                             handler.clone(),

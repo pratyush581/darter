@@ -381,7 +381,6 @@ class HTTPServer:
             finally:
                 writer.close()
             return
-        peer = writer.get_extra_info("peername")
         try:
             keep_alive = True
             first = True
