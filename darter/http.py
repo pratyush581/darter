@@ -93,7 +93,7 @@ class Request:
     )
 
     def __init__(self, method: str, target: str, version: str, headers: Headers,
-                 *, body: bytes = b"", body_reader: Optional["_BodyReader"] = None,
+                 *, body: bytes = b"", body_reader: Any = None,
                  client_addr: tuple[str, int] | None = None) -> None:
         self.method = method.upper()
         self.load_level = 0

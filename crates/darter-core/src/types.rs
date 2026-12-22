@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use futures_core::Stream;
+
 pub type HeaderList = Vec<(String, String)>;
 
 /// One streamed request-body chunk (or an error, e.g. body too large).
@@ -81,15 +83,16 @@ pub trait ChunkSource: Send {
 
 impl<S> ChunkSource for S
 where
-    S: futures_core::Stream<Item = std::io::Result<Vec<u8>>> + Send + Unpin,
+    S: Stream<Item = std::io::Result<Vec<u8>>> + Send + Unpin,
 {
     fn next_chunk(
         &mut self,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Option<std::io::Result<Vec<u8>>>> + Send + '_>,
     > {
-        Box::pin(std::future::poll_fn(|cx| {
-            std::pin::Pin::new(self).poll_next(cx)
+        let this = self;
+        Box::pin(std::future::poll_fn(move |cx| {
+            std::pin::Pin::new(&mut *this).poll_next(cx)
         }))
     }
 }

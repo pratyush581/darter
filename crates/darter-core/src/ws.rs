@@ -123,7 +123,8 @@ mod sha1_compat {
                 self.buffer.push(0);
             }
             self.buffer.extend_from_slice(&bit_length.to_be_bytes());
-            for chunk in self.buffer.chunks_exact(64) {
+            let buffer = std::mem::take(&mut self.buffer);
+            for chunk in buffer.chunks_exact(64) {
                 let block: [u8; 64] = chunk.try_into().unwrap();
                 self.process(&block);
             }
@@ -317,7 +318,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> WebSocket<R, W> {
                     self.close_code = Some(code);
                     return Ok(Message::Close(code, reason));
                 }
-                other => {
+                _other => {
                     self.close(PROTOCOL_ERROR, "unknown opcode").await?;
                     return Err(WsError::Protocol("unknown opcode"));
                 }

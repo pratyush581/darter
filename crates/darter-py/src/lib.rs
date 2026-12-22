@@ -189,12 +189,16 @@ impl PyBufferedBody {
     }
 
     fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let mut guard = self.chunks.lock().expect("body mutex");
-        if guard.is_empty() {
-            return Err(PyStopAsyncIteration::new_err("end of request body"));
-        }
-        let chunk = std::mem::take(&mut *guard);
-        Ok(Python::with_gil(|py| PyBytes::new(py, &chunk).into_any().unbind()))
+        let chunk = {
+            let mut guard = self.chunks.lock().expect("body mutex");
+            if guard.is_empty() {
+                return Err(PyStopAsyncIteration::new_err("end of request body"));
+            }
+            std::mem::take(&mut *guard)
+        };
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            Ok(Python::with_gil(|py| PyBytes::new(py, &chunk).into_any().unbind()))
+        })
     }
 }
 
