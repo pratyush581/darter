@@ -9,7 +9,7 @@ import asyncio
 import inspect
 import random
 import time
-from typing import Any, Callable, Optional
+from typing import Any, AsyncIterator, Callable, Optional
 
 from .errors import ServiceUnavailable
 
@@ -120,7 +120,10 @@ class Scheduler:
         """Starts the jobs on an external loop (the background thread's loop
         when the Rust engine owns the main loop)."""
         for seconds, job in self._jobs:
-            self._tasks.append(loop.create_task(self._loop(seconds, job)))
+            loop.call_soon_threadsafe(self._start_job, seconds, job)
+
+    def _start_job(self, seconds: float, job: Callable[[], Any]) -> None:
+        self._tasks.append(asyncio.create_task(self._loop(seconds, job)))
 
     async def stop(self) -> None:
         for task in self._tasks:
@@ -174,8 +177,9 @@ class Shedder:
 
 
 class _UpstreamBodyReader:
-    def __init__(self, reader: asyncio.StreamReader, remaining: Optional[int],
-                 chunked: bool, pair: tuple[Any, Any], pool: "Upstream") -> None:
+    def __init__(self, reader: Optional[asyncio.StreamReader], remaining: Optional[int],
+                 chunked: bool, pair: Optional[tuple[Any, Any]], pool: "Upstream",
+                 *, prefix: bytes = b"") -> None:
         self._reader = reader
         self._remaining = remaining
         self._chunked = chunked
@@ -183,9 +187,22 @@ class _UpstreamBodyReader:
         self._done = False
         self._pair = pair
         self._pool = pool
+        self._prefix = prefix
+        self._released = False
 
     async def read(self, size: int = 65536) -> bytes:
+        if size <= 0:
+            return b""
+        if self._prefix:
+            chunk = self._prefix[:size]
+            self._prefix = self._prefix[size:]
+            if not self._prefix and self._reader is None:
+                self._done = True
+            return chunk
         if self._done:
+            return b""
+        if self._reader is None:
+            self._done = True
             return b""
         chunk = await (self._read_chunked(size) if self._chunked else self._read_sized(size))
         if not chunk:
@@ -193,6 +210,7 @@ class _UpstreamBodyReader:
         return chunk
 
     async def _read_sized(self, size: int) -> bytes:
+        assert self._reader is not None
         if self._remaining is None or self._remaining <= 0:
             return b""
         want = min(size, self._remaining)
@@ -201,6 +219,7 @@ class _UpstreamBodyReader:
         return data
 
     async def _read_chunked(self, size: int) -> bytes:
+        assert self._reader is not None
         if self._chunk_left == 0:
             line = await self._reader.readline()
             if not line or line in (b"\r\n", b"\n"):
@@ -222,7 +241,9 @@ class _UpstreamBodyReader:
         while not self._done:
             if not await self.read(65536):
                 break
-        self._pool._release(self._pair)
+        if self._pair is not None and not self._released:
+            self._released = True
+            self._pool._release(self._pair)
 
 
 class Upstream:
@@ -287,14 +308,10 @@ class Upstream:
             self._request_once, method, path, body, headers or {},
             **self.retry_options,
         )
-        assert reader is not None
-        if buffered:
-            chunk = buffered
-
-            async def one_shot() -> AsyncIterator[bytes]:
-                yield chunk  # noqa: B023  (loop-local)
-
-            reader._prefix = one_shot()  # type: ignore[attr-defined]
+        if reader is None:
+            reader = _UpstreamBodyReader(None, 0, False, None, self, prefix=buffered)
+        elif buffered:
+            reader._prefix = buffered
         return status, resp_headers, reader
 
     async def _request_once(

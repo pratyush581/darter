@@ -15,7 +15,7 @@ import base64
 import hashlib
 import json
 import struct
-from typing import Any, AsyncIterator, Callable, Iterable, Optional, Union
+from typing import Any, Optional, Union
 
 __all__ = ["WebSocket", "Rooms", "websocket_accept_key"]
 
@@ -40,7 +40,7 @@ def websocket_accept_key(client_key: str) -> str:
     return base64.b64encode(digest).decode("ascii")
 
 
-Message = tuple[str, Any]
+Message = tuple[str, Any, ...]
 
 
 class WebSocket:

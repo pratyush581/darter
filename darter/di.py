@@ -17,7 +17,6 @@ only resolves when first awaited. Tests override with `app.override(T, fn)`.
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
@@ -49,7 +48,7 @@ class _Lazy:
 
     def __await__(self):
         if self._resolved:
-            return _already(self._value)
+            return _already(self._value).__await__()
         return self._resolve().__await__()
 
     async def _resolve(self) -> Any:

@@ -127,6 +127,11 @@ async def test_upstream_pooled_client_against_darter():
             chunks.append(chunk)
         assert b"".join(chunks) == b"stream-ed"
 
-        # second request reuses the pooled connection
-        status, headers, buffered = await upstream.request("GET", "/hello")
+        # The buffered request API also returns any remaining stream reader.
+        status, headers, body_reader, buffered = await upstream.request("GET", "/hello")
         assert status == 200
+        body = bytearray(buffered)
+        if body_reader is not None:
+            while chunk := await body_reader.read():
+                body.extend(chunk)
+        assert body == b"stream-ed"

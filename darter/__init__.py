@@ -24,6 +24,7 @@ from .errors import (BadRequest, Forbidden, HTTPError, MethodNotAllowed, NotFoun
 from .sse import SSEEvent, sse_response
 from .files import parse_size, send_file, validate_type
 from .http import Request, Response
+from .runtime import CircuitBreaker, Upstream, retry, run_blocking
 
 __version__ = "0.1.0"
 
@@ -37,4 +38,5 @@ __all__ = [
     "SSEEvent", "sse_response",
     "parse_size", "send_file", "validate_type",
     "Request", "Response",
+    "retry", "CircuitBreaker", "Upstream", "run_blocking",
 ]

@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
 
 [project]
 name = "darter"
@@ -21,14 +21,17 @@ classifiers = [
     "Framework :: AsyncIO",
     "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
 ]
-dependencies = []
+dependencies = ["tomli>=2; python_version < '3.11'"]
 
 [project.optional-dependencies]
 yaml = ["PyYAML>=6.0"]
 dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "ruff>=0.4", "mypy>=1.10", "types-PyYAML"]
 
-[tool.setuptools.packages.find]
-include = ["darter*"]
+[tool.maturin]
+manifest-path = "crates/darter-py/Cargo.toml"
+python-source = "."
+module-name = "darter._core"
+features = ["pyo3/extension-module", "pyo3/abi3-py310"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

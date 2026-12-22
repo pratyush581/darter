@@ -16,7 +16,8 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import fields, is_dataclass, MISSING
-from typing import Any
+import types
+from typing import Any, Union, get_args, get_origin, get_type_hints
 
 __all__ = ["load_config", "apply_env_overrides", "validate", "Node", "ConfigError"]
 
@@ -33,8 +34,13 @@ def load_config(path: str) -> dict[str, Any]:
     if suffix == ".json":
         return json.loads(data)
     if suffix == ".toml":
-        import tomllib  # stdlib, 3.11+
-
+        try:
+            import tomllib
+        except ImportError:  # Python 3.10
+            try:
+                import tomli as tomllib  # type: ignore[no-redef, import-not-found]
+            except ImportError as exc:  # pragma: no cover
+                raise ConfigError("TOML config on Python 3.10 needs tomli") from exc
         return tomllib.loads(data.decode("utf-8"))
     if suffix in (".yaml", ".yml"):
         try:
@@ -105,27 +111,46 @@ def _build(raw: Any, schema: Any) -> Any:
         return raw
     if schema is Any:
         return raw
-    origin = getattr(schema, "__origin__", None)
+    origin = get_origin(schema)
+    args = get_args(schema)
     if origin in (list, tuple):
-        item_type = schema.__args__[0] if schema.__args__ else Any
         if not isinstance(raw, (list, tuple)):
             raise ConfigError(f"expected a list, got {raw!r}")
-        return type(origin)([_build(item, item_type) for item in raw]) if origin is list \
-            else tuple([_build(item, item_type) for item in raw])
+        if origin is tuple and len(args) > 1 and args[-1] is not Ellipsis:
+            if len(raw) != len(args):
+                raise ConfigError(f"expected {len(args)} tuple items, got {len(raw)}")
+            values = [_build(item, item_type) for item, item_type in zip(raw, args)]
+        else:
+            item_type = args[0] if args else Any
+            values = [_build(item, item_type) for item in raw]
+        return tuple(values) if origin is tuple else values
     if origin is dict:
         if not isinstance(raw, dict):
             raise ConfigError(f"expected a dict, got {raw!r}")
-        value_type = schema.__args__[1] if len(schema.__args__) > 1 else Any
-        return {k: _build(v, value_type) for k, v in raw.items()}
-    if origin is type(None):
-        return raw
+        key_type, value_type = args if len(args) == 2 else (Any, Any)
+        return {_build(k, key_type): _build(v, value_type) for k, v in raw.items()}
+    if origin in (Union, types.UnionType):
+        if raw is None and type(None) in args:
+            return None
+        for candidate in args:
+            if candidate is type(None):
+                continue
+            try:
+                return _build(raw, candidate)
+            except (ConfigError, TypeError, ValueError):
+                continue
+        raise ConfigError(f"value {raw!r} does not match {schema!r}")
     if is_dataclass(schema):
         if not isinstance(raw, dict):
             raise ConfigError(f"expected a mapping for {schema.__name__}, got {raw!r}")
+        try:
+            hints = get_type_hints(schema)
+        except (NameError, TypeError):  # unresolved forward reference
+            hints = {}
         kwargs: dict[str, Any] = {}
         for field in fields(schema):
             if field.name in raw:
-                kwargs[field.name] = _build(raw[field.name], field.type)
+                kwargs[field.name] = _build(raw[field.name], hints.get(field.name, field.type))
             elif field.default is not MISSING or field.default_factory is not MISSING:
                 continue
             else:
