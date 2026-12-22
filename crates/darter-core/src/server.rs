@@ -131,7 +131,7 @@ fn load_level_of(busy: &AtomicUsize, config: &ServerConfig) -> u8 {
 ///   slot to free up (tier 1); if the TTL expires it is shed with 503
 /// - at the hard limit: shed with 503 immediately (tier 2)
 async fn admit_connection(busy: &AtomicUsize, config: &ServerConfig) -> bool {
-    let mut current = busy.load(Ordering::Relaxed);
+    let current = busy.load(Ordering::Relaxed);
     if current >= config.max_connections {
         return false; // tier 2: immediate 503
     }
@@ -415,7 +415,7 @@ async fn handle_connection(
                 // not reused afterwards.
                 let cap = route_cap.unwrap_or(0).max(config.max_body);
                 return handle_streaming_request(
-                    head, reader, writer, handler, params, decoded_path, raw_query,
+                    head, reader, &mut writer, handler, params, decoded_path, raw_query,
                     query, cap, level,
                 )
                 .await;
@@ -485,7 +485,7 @@ fn build_request(
 #[allow(clippy::too_many_arguments)]
 async fn handle_streaming_request(
     head: http1::Head,
-    mut reader: tokio::net::tcp::OwnedReadHalf,
+    reader: tokio::net::tcp::OwnedReadHalf,
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
     handler: crate::router::BoxedHandler,
     params: Vec<(String, String)>,

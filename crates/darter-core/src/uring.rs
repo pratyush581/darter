@@ -16,7 +16,7 @@ const PUMP_POLL_MS: u64 = 250;
 
 /// Cheap probe: creating a ring proves the kernel supports io_uring.
 pub fn io_uring_available() -> bool {
-    matches!(io_uring::IoRing::new(8), Ok(_))
+    matches!(io_uring::IoUring::new(8), Ok(_))
 }
 
 /// Accept pump: submits one ACCEPT opcode at a time on an io_uring ring and
@@ -27,18 +27,26 @@ pub fn accept_pump(
     tx: tokio::sync::mpsc::Sender<io::Result<std::net::TcpStream>>,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
-    let mut ring = io_uring::IoRing::new(PUMP_RING_ENTRIES)?;
+    let mut ring = io_uring::IoUring::new(PUMP_RING_ENTRIES)?;
     let listener_fd = listener.as_raw_fd();
     while !stop.load(Ordering::Relaxed) {
-        // submit one accept
-        let entry = io_uring::opcode::Accept::new(listener_fd)
-            .build()
-            .user_data(0x1);
+        // submit one accept; the kernel writes the peer address into the
+        // storage we keep alive until the completion is consumed
+        let mut sockaddr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut socklen: libc::socklen_t =
+            std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        let entry = io_uring::opcode::Accept::new(
+            listener_fd,
+            &mut sockaddr as *mut libc::sockaddr_storage as *mut libc::sockaddr,
+            &mut socklen,
+        )
+        .build()
+        .user_data(0x1);
         {
             let mut submission = ring.submission();
             unsafe {
                 submission
-                    .push(entry)
+                    .push(&entry)
                     .map_err(|_| io::Error::new(io::ErrorKind::Other, "submission queue full"))?;
             }
         }
@@ -48,7 +56,7 @@ pub fn accept_pump(
         let timeout = io_uring::types::Timespec::new()
             .sec(PUMP_POLL_MS / 1000)
             .nsec((PUMP_POLL_MS % 1000) * 1_000_000);
-        let args = io_uring::submit::SubmitArgs::timespec(&timeout);
+        let args = io_uring::types::SubmitArgs::new().timespec(&timeout);
         let _ = ring.submitter().submit_with_args(1, &args);
         {
             let completion = ring.completion();
