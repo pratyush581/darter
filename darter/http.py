@@ -380,8 +380,11 @@ class HTTPServer:
                                                        self._is_chunked(request))
                 else:
                     try:
-                        request.body = await self._read_body(
-                            reader, request, getattr(app, "max_body", DEFAULT_MAX_BODY))
+                        body_cap = getattr(app, "max_body", DEFAULT_MAX_BODY)
+                        route_cap = getattr(route, "max_size", None)
+                        if route_cap is not None:
+                            body_cap = max(body_cap, route_cap)
+                        request.body = await self._read_body(reader, request, body_cap)
                     except asyncio.IncompleteReadError:
                         break
                     except _BodyTooLarge:
@@ -448,20 +451,29 @@ class HTTPServer:
                        client_addr=writer.get_extra_info("peername"))
 
     @staticmethod
-    def _content_length(request: Request) -> Optional[int]:
-        value = request.headers.get("content-length")
-        if value is None:
-            return None
-        try:
-            length = int(value)
-        except ValueError:
-            return None
-        return max(length, 0)
+    def _body_framing(request: Request) -> tuple[Optional[int], bool]:
+        lengths = request.headers.get_all("content-length")
+        encodings = request.headers.get_all("transfer-encoding")
+        if len(lengths) > 1 or len(encodings) > 1 or (lengths and encodings):
+            raise ValueError("conflicting request body framing")
+        if encodings:
+            if encodings[0].strip().lower() != "chunked":
+                raise ValueError("unsupported transfer-encoding")
+            return None, True
+        if not lengths:
+            return 0, False
+        value = lengths[0].strip()
+        if not value.isdigit():
+            raise ValueError("invalid content-length")
+        return int(value), False
 
-    @staticmethod
-    def _is_chunked(request: Request) -> bool:
-        transfer = request.headers.get("transfer-encoding", "")
-        return "chunked" in transfer.lower()
+    @classmethod
+    def _content_length(cls, request: Request) -> Optional[int]:
+        return cls._body_framing(request)[0]
+
+    @classmethod
+    def _is_chunked(cls, request: Request) -> bool:
+        return cls._body_framing(request)[1]
 
     async def _read_body(self, reader: asyncio.StreamReader, request: Request,
                          cap: int) -> bytes:
@@ -561,7 +573,7 @@ class HTTPServer:
             return
 
         body = response.body or b""
-        if body:
+        if body and response.status not in (204, 304):
             writer.write(body)
         await writer.drain()
 
