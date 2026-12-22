@@ -94,7 +94,10 @@ impl PyRequest {
             None => {
                 // buffered request: yield the whole body once
                 let buffered = self.inner.body.clone();
-                let stream = Py::new(py, PyBufferedBody { chunks: buffered })?;
+                let stream = Py::new(
+                    py,
+                    PyBufferedBody { chunks: std::sync::Mutex::new(buffered) },
+                )?;
                 Ok(stream.into_any())
             }
         }
@@ -249,7 +252,7 @@ impl PyWebSocket {
         let ws = self.ws.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             ws.lock().await.send_text(&text).await.map_err(py_err)?;
-            Ok(Python::attach(|py| py.None()))
+            Ok(())
         })
     }
 
@@ -261,7 +264,7 @@ impl PyWebSocket {
         let ws = self.ws.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             ws.lock().await.send_binary(&data).await.map_err(py_err)?;
-            Ok(Python::attach(|py| py.None()))
+            Ok(())
         })
     }
 
@@ -278,7 +281,7 @@ impl PyWebSocket {
         let ws = self.ws.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             ws.lock().await.pause();
-            Ok(Python::attach(|py| py.None()))
+            Ok(())
         })
     }
 
@@ -286,7 +289,7 @@ impl PyWebSocket {
         let ws = self.ws.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             ws.lock().await.unpause();
-            Ok(Python::attach(|py| py.None()))
+            Ok(())
         })
     }
 
@@ -300,7 +303,7 @@ impl PyWebSocket {
         let ws = self.ws.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             ws.lock().await.close(code, &reason).await.map_err(py_err)?;
-            Ok(Python::attach(|py| py.None()))
+            Ok(())
         })
     }
 }
