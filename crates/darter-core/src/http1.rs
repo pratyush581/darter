@@ -260,19 +260,40 @@ pub async fn write_response<W: AsyncWrite + Unpin>(
         }
     }
     head.push_str("\r\n");
-    writer.write_all(head.as_bytes()).await?;
+
+    // Batched writes: one write syscall for header + fixed body, and stream
+    // chunks coalesced into ~32KB batches instead of one syscall per chunk.
+    let mut frame = Vec::with_capacity(head.len() + 128);
+    frame.extend_from_slice(head.as_bytes());
 
     if no_body {
+        writer.write_all(&frame).await?;
         return writer.flush().await;
     }
     match &mut response.body {
         Body::Stream(source) => {
+            let mut batch = frame; // header bytes go out with the first batch
             while let Some(item) = source.next_chunk().await {
                 let chunk = item?;
                 if chunk.is_empty() {
                     continue;
                 }
-                write_chunk(writer, &chunk).await?;
+                if chunked {
+                    batch.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+                    batch.extend_from_slice(&chunk);
+                    batch.extend_from_slice(b"\r\n");
+                } else {
+                    batch.extend_from_slice(&chunk);
+                }
+                if batch.len() >= 32 * 1024 {
+                    writer.write_all(&batch).await?;
+                    writer.flush().await?;
+                    batch.clear();
+                }
+            }
+            if !batch.is_empty() {
+                writer.write_all(&batch).await?;
+                writer.flush().await?;
             }
             if chunked {
                 writer.write_all(b"0\r\n\r\n").await?;
@@ -280,23 +301,17 @@ pub async fn write_response<W: AsyncWrite + Unpin>(
             writer.flush().await
         }
         Body::Bytes(bytes) => {
-            writer.write_all(bytes).await?;
+            if !head_only && response.status != 204 && response.status != 304 {
+                frame.extend_from_slice(bytes);
+            }
+            writer.write_all(&frame).await?;
             writer.flush().await
         }
-        Body::Empty => writer.flush().await,
+        Body::Empty => {
+            writer.write_all(&frame).await?;
+            writer.flush().await
+        }
     }
-}
-
-async fn write_chunk<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    chunk: &[u8],
-) -> io::Result<()> {
-    writer
-        .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
-        .await?;
-    writer.write_all(chunk).await?;
-    writer.write_all(b"\r\n").await?;
-    writer.flush().await
 }
 
 fn http_date() -> String {

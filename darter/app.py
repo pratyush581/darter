@@ -43,7 +43,11 @@ class App:
         *,
         max_body: int = DEFAULT_MAX_BODY,
         log_level: str | None = None,
+        io_uring: bool = False,
     ) -> None:
+        # Request the io_uring accept path when the wheel was built with the
+        # feature; falls back to epoll at runtime otherwise.
+        self.io_uring = bool(io_uring)
         self.router = Router()
         self.providers = Providers()
         self.error_handlers = ErrorHandlerRegistry()
@@ -234,7 +238,7 @@ class App:
         if route.max_size is None and not route.allowed_types:
             return
 
-        parser = None
+        parser: Any = None
         if route.allowed_types:
             content_type = request.content_type or ""
             if not content_type.lower().startswith("multipart/form-data"):
@@ -475,8 +479,9 @@ class App:
             # Rust engine owns the main loop
             self.scheduler.start_on(_bg_loop())
         self.logger.info("listening", host=host, port=port, engine="rust",
-                         reuse_port=reuse_port)
-        core_server.serve(host, port, reuse_port=reuse_port, drain_grace=10.0)
+                         reuse_port=reuse_port, io_uring=self.io_uring)
+        core_server.serve(host, port, reuse_port=reuse_port, drain_grace=10.0,
+                          io_uring=self.io_uring)
 
     def _run_startup_sync(self) -> None:
         try:

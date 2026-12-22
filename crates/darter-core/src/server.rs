@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
@@ -175,6 +175,108 @@ async fn reject_503(mut stream: TcpStream) {
             b"HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
         )
         .await;
+}
+
+/// Binds a plain listener (no SO_REUSEPORT) as a non-blocking std socket.
+pub fn bind_plain(host: &str, port: u16) -> io::Result<std::net::TcpListener> {
+    let address: std::net::SocketAddr = format!("{host}:{port}")
+        .parse()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let listener = std::net::TcpListener::bind(address)?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+/// Chooses the accept path at runtime: the io_uring pump when the feature is
+/// compiled in and the kernel supports it, tokio's epoll reactor otherwise.
+/// The listener is a non-blocking std socket in both cases.
+pub async fn serve_std_auto(
+    std_listener: std::net::TcpListener,
+    router: Arc<Router>,
+    config: ServerConfig,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+) -> io::Result<()> {
+    std_listener.set_nonblocking(true).ok();
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    if crate::uring::io_uring_available() {
+        return serve_uring_with_shutdown(std_listener, router, config, shutdown).await;
+    }
+    let listener = TcpListener::from_std(std_listener)?;
+    serve_with_shutdown(listener, router, config, shutdown).await
+}
+
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+async fn serve_uring_with_shutdown(
+    std_listener: std::net::TcpListener,
+    router: Arc<Router>,
+    config: ServerConfig,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+) -> io::Result<()> {
+    use std::sync::atomic::AtomicBool;
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let busy = Arc::new(AtomicUsize::new(0));
+    let limits = HeadLimits {
+        max_line: 16 * 1024,
+        max_headers: 128,
+        max_body: config.max_body,
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<io::Result<std::net::TcpStream>>(64);
+    let pump_stop = stop.clone();
+    let pump = tokio::task::spawn_blocking(move || {
+        let _ = crate::uring::accept_pump(std_listener, tx, pump_stop);
+    });
+
+    loop {
+        let accepted = tokio::select! {
+            accepted = rx.recv() => accepted,
+            _ = wait_for_shutdown(shutdown.clone()) => {
+                stop.store(true, Ordering::Relaxed);
+                break;
+            }
+        };
+        let Some(accepted) = accepted else {
+            // pump ended without a shutdown signal: fatal
+            if !stop.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "io_uring accept pump exited unexpectedly",
+                ));
+            }
+            break;
+        };
+        let Ok(std_stream) = accepted else { continue };
+        let Ok(stream) = tokio::net::TcpStream::from_std(std_stream) else {
+            continue;
+        };
+        let router = router.clone();
+        let config = config.clone();
+        let limits = limits.clone();
+        let busy = busy.clone();
+        let in_flight = in_flight.clone();
+        in_flight.fetch_add(1, Ordering::Relaxed);
+        tokio::spawn(async move {
+            if !admit_connection(&busy, &config).await {
+                reject_503(stream).await;
+                in_flight.fetch_sub(1, Ordering::Relaxed);
+                return;
+            }
+            let _ = handle_connection(stream, router, config, limits, busy.clone()).await;
+            busy.fetch_sub(1, Ordering::Relaxed);
+            in_flight.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+    let deadline = tokio::time::Instant::now() + config.drain_grace;
+    while in_flight.load(Ordering::Relaxed) > 0 {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let _ = pump.await;
+    Ok(())
 }
 
 pub async fn serve(

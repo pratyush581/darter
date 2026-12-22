@@ -448,8 +448,10 @@ impl CoreServer {
     /// Python handlers run normally on the tokio runtime's threads.
     /// With `reuse_port`, the listener binds with SO_REUSEPORT so several
     /// worker processes can share the port; SIGTERM drains in-flight
-    /// connections and exits.
-    #[pyo3(signature = (host, port, reuse_port=false, drain_grace=None))]
+    /// connections and exits. With `io_uring`, accepts are batched on an
+    /// io_uring ring when the wheel was built with the feature and the
+    /// kernel supports it; tokio's epoll reactor is the fallback.
+    #[pyo3(signature = (host, port, reuse_port=false, drain_grace=None, io_uring=false))]
     fn serve(
         &self,
         py: Python<'_>,
@@ -457,6 +459,7 @@ impl CoreServer {
         port: u16,
         reuse_port: bool,
         drain_grace: Option<f64>,
+        io_uring: bool,
     ) -> PyResult<()> {
         // Clone everything we need; `allow_threads` forbids holding pyclass
         // borrows across the release.
@@ -470,11 +473,15 @@ impl CoreServer {
         if let Some(grace) = drain_grace {
             config.drain_grace = std::time::Duration::from_secs_f64(grace.max(0.0));
         }
-        let std_listener = if reuse_port {
-            Some(
+        let std_listener = if reuse_port || io_uring {
+            let bound = if reuse_port {
                 darter_core::server::bind_reuseport(host, port)
-                    .map_err(|e| PyRuntimeError::new_err(format!("bind {host}:{port}: {e}")))?,
-            )
+            } else {
+                darter_core::server::bind_plain(host, port)
+            };
+            Some(bound.map_err(|e| {
+                PyRuntimeError::new_err(format!("bind {host}:{port}: {e}"))
+            })?)
         } else {
             None
         };
@@ -487,16 +494,32 @@ impl CoreServer {
             let router = Arc::new(build_router(routes, http_entry, ws_entry)?);
             let address = format!("{host}:{port}");
             pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
-                let listener = match std_listener {
-                    Some(std_listener) => tokio::net::TcpListener::from_std(std_listener)
-                        .map_err(|e| PyRuntimeError::new_err(format!("listen {address}: {e}")))?,
-                    None => tokio::net::TcpListener::bind(&address)
+                let result = match std_listener {
+                    // io_uring flag: runtime accept-path selection with an
+                    // epoll fallback when the feature/kernel is unavailable
+                    Some(std_listener) if io_uring => {
+                        darter_core::server::serve_std_auto(
+                            std_listener, router, config, None,
+                        )
                         .await
-                        .map_err(|e| PyRuntimeError::new_err(format!("bind {address}: {e}")))?,
+                    }
+                    Some(std_listener) => {
+                        let listener = tokio::net::TcpListener::from_std(std_listener)
+                            .map_err(|e| {
+                                PyRuntimeError::new_err(format!("listen {address}: {e}"))
+                            })?;
+                        darter_core::server::serve(listener, router, config).await
+                    }
+                    None => {
+                        let listener = tokio::net::TcpListener::bind(&address)
+                            .await
+                            .map_err(|e| {
+                                PyRuntimeError::new_err(format!("bind {address}: {e}"))
+                            })?;
+                        darter_core::server::serve(listener, router, config).await
+                    }
                 };
-                darter_core::server::serve(listener, router, config)
-                    .await
-                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+                result.map_err(|e| PyRuntimeError::new_err(e.to_string()))
             })
         })
     }
@@ -628,6 +651,18 @@ fn http_date() -> String {
     http1::http_date()
 }
 
+#[pyfunction]
+fn io_uring_available() -> bool {
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    {
+        darter_core::uring::io_uring_available()
+    }
+    #[cfg(not(all(target_os = "linux", feature = "io-uring")))]
+    {
+        false
+    }
+}
+
 #[pymodule]
 #[pyo3(name = "darter._core")]
 fn darter_core_module(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -642,5 +677,6 @@ fn darter_core_module(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult
     module.add_function(wrap_pyfunction!(parse_query, module)?)?;
     module.add_function(wrap_pyfunction!(percent_decode, module)?)?;
     module.add_function(wrap_pyfunction!(http_date, module)?)?;
+    module.add_function(wrap_pyfunction!(io_uring_available, module)?)?;
     Ok(())
 }

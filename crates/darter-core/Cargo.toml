@@ -8,7 +8,15 @@ description = "Darter web framework core: HTTP/1.1 server, router, websocket, SS
 [dependencies]
 tokio = { workspace = true }
 futures-core = "0.3"
-socket2 = "0.5"
+socket2 = { version = "0.5", features = ["all"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { version = "0.6", optional = true }
+
+[features]
+default = []
+# Batched accepts on an io_uring ring (Linux); epoll fallback otherwise.
+io-uring = ["dep:io-uring"]
 
 [dev-dependencies]
 futures-util = "0.3"

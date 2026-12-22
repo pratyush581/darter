@@ -18,6 +18,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-targets
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Feature-flagged io_uring path compiles (Linux)
+        run: cargo check --workspace --features darter-py/io-uring
 
   build-wheels:
     name: Build darter._core wheel
