@@ -1,0 +1,13 @@
+[package]
+name = "darter-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Darter web framework core: HTTP/1.1 server, router, websocket, SSE, multipart."
+
+[dependencies]
+tokio = { workspace = true }
+futures-core = "0.3"
+
+[dev-dependencies]
+futures-util = "0.3"

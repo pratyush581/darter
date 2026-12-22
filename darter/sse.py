@@ -1,0 +1,102 @@
+"""SSE helpers (pure Python side).
+
+A handler returns `sse_response(request, source)` where source yields
+SSEEvent (or plain data / dicts); the framework formats the wire protocol.
+`request.last_event_id()` gives the reconnect cursor so handlers can resume
+exactly where the client left off.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Union
+
+from .http import Request, Response
+
+__all__ = ["SSEEvent", "sse_response"]
+
+
+@dataclass
+class SSEEvent:
+    data: Any = ""
+    event: str | None = None
+    id: str | int | None = None
+    retry: int | None = None
+
+    def format(self) -> str:
+        out = ""
+        if self.retry is not None:
+            out += f"retry: {self.retry}\n"
+        if self.event is not None:
+            out += f"event: {self.event}\n"
+        if self.id is not None:
+            out += f"id: {self.id}\n"
+        data = self.data
+        if not isinstance(data, str):
+            data = json.dumps(data)
+        for line in data.split("\n"):
+            out += f"data: {line}\n"
+        return out + "\n"
+
+
+def _format(item: Any) -> str:
+    if isinstance(item, SSEEvent):
+        return item.format()
+    if isinstance(item, str):
+        return SSEEvent(data=item).format()
+    if isinstance(item, dict):
+        return SSEEvent(data=json.dumps(item)).format()
+    raise TypeError(f"cannot render {type(item).__name__} as an SSE event")
+
+
+def sse_response(
+    request: Request,
+    source: AsyncIterator[Any],
+    *,
+    retry: int | None = None,
+    keepalive: float | None = None,
+) -> Response:
+    """Builds the text/event-stream response for an async event source.
+
+    retry: reconnect hint sent to the client (ms).
+    keepalive: seconds between ':' comment pings (None disables).
+    """
+    import asyncio
+
+    async def stream() -> AsyncIterator[bytes]:
+        if retry is not None:
+            yield SSEEvent(retry=retry).format().encode()
+        if keepalive is None:
+            async for item in source:
+                yield _format(item).encode()
+        else:
+            gen = source.__aiter__()
+            pending = asyncio.create_task(gen.__anext__())
+            try:
+                while True:
+                    done, _ = await asyncio.wait((pending,), timeout=keepalive)
+                    if not done:
+                        yield b": keep-alive\n\n"
+                        continue
+                    try:
+                        item = pending.result()
+                    except StopAsyncIteration:
+                        break
+                    yield _format(item).encode()
+                    pending = asyncio.create_task(gen.__anext__())
+            finally:
+                if not pending.done():
+                    pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+
+    response = Response.stream(stream(), content_type="text/event-stream")
+    response.headers.append(("cache-control", "no-cache"))
+    response.headers.append(("x-accel-buffering", "no"))
+    last_id = request.last_event_id()
+    if last_id is not None:
+        response.headers.append(("x-last-event-id-seen", last_id))
+    return response
+
+
+SSEValue = Union[SSEEvent, str, dict]

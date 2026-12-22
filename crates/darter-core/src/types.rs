@@ -1,0 +1,145 @@
+//! Request / Response types shared by the server and the bindings.
+
+use std::collections::HashMap;
+
+pub type HeaderList = Vec<(String, String)>;
+
+/// A parsed request. The body is fully buffered (capped by
+/// `ServerConfig::max_body`); streaming request bodies are the next step.
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub raw_query: String,
+    pub query: HashMap<String, String>,
+    pub headers: HeaderList,
+    pub params: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub version: (u8, u8),
+}
+
+impl Request {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let lower = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(k, _)| k.to_ascii_lowercase() == lower)
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn cookie(&self, name: &str) -> Option<String> {
+        let raw = self.header("cookie")?;
+        for part in raw.split(';') {
+            let part = part.trim();
+            if let Some((k, v)) = part.split_once('=') {
+                if k.trim() == name {
+                    return Some(v.trim().to_string());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn last_event_id(&self) -> Option<String> {
+        self.header("last-event-id").map(|s| s.to_string())
+    }
+
+    pub fn wants_keep_alive(&self) -> bool {
+        let connection = self.header("connection").unwrap_or("").to_ascii_lowercase();
+        if self.version.0 == 1 && self.version.1 == 0 {
+            connection.contains("keep-alive")
+        } else {
+            !connection.contains("close")
+        }
+    }
+}
+
+/// A source of response body chunks. Implemented for any
+/// `futures_core::Stream<Item = io::Result<Vec<u8>>> + Unpin`.
+pub trait ChunkSource: Send {
+    fn next_chunk(
+        &mut self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<std::io::Result<Vec<u8>>>> + Send + '_>,
+    >;
+}
+
+impl<S> ChunkSource for S
+where
+    S: futures_core::Stream<Item = std::io::Result<Vec<u8>>> + Send + Unpin,
+{
+    fn next_chunk(
+        &mut self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<std::io::Result<Vec<u8>>>> + Send + '_>,
+    > {
+        Box::pin(std::future::poll_fn(|cx| {
+            std::pin::Pin::new(self).poll_next(cx)
+        }))
+    }
+}
+
+/// Response body: bytes, an async byte stream (chunked out), or empty.
+pub enum Body {
+    Empty,
+    Bytes(Vec<u8>),
+    Stream(Box<dyn ChunkSource>),
+}
+
+/// An HTTP response.
+pub struct Response {
+    pub status: u16,
+    pub headers: HeaderList,
+    pub body: Body,
+}
+
+impl Response {
+    pub fn new(status: u16) -> Self {
+        Response { status, headers: Vec::new(), body: Body::Empty }
+    }
+
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    pub fn with_bytes(mut self, content_type: &str, bytes: Vec<u8>) -> Self {
+        self.headers.push(("content-type".into(), content_type.into()));
+        self.body = Body::Bytes(bytes);
+        self
+    }
+
+    pub fn text(self, value: impl Into<String>) -> Self {
+        self.with_bytes("text/plain; charset=utf-8", value.into().into_bytes())
+    }
+
+    pub fn json(self, value: impl Into<String>) -> Self {
+        self.with_bytes("application/json", value.into().into_bytes())
+    }
+
+    pub fn html(self, value: impl Into<String>) -> Self {
+        self.with_bytes("text/html; charset=utf-8", value.into().into_bytes())
+    }
+
+    pub fn stream<S>(mut self, stream: S) -> Self
+    where
+        S: futures_core::Stream<Item = std::io::Result<Vec<u8>>> + Send + Unpin + 'static,
+    {
+        self.body = Body::Stream(Box::new(stream));
+        self
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let lower = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(k, _)| k.to_ascii_lowercase() == lower)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+impl std::fmt::Debug for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Response({}, {} hdrs)", self.status, self.headers.len())
+    }
+}

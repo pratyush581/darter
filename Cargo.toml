@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["crates/darter-core", "crates/darter-py"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }

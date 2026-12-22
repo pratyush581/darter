@@ -1,0 +1,17 @@
+[package]
+name = "darter-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Python bindings for the Darter web framework (PyO3)."
+
+[lib]
+name = "_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = { version = "0.29", features = ["extension-module"] }
+pyo3-async-runtimes = { version = "0.29", features = ["tokio-runtime"] }
+tokio = { workspace = true }
+darter-core = { path = "../darter-core" }
+futures-core = "0.3"

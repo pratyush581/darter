@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+dist/
+build/
+
+# Rust
+target/
+Cargo.lock.orig
+
+# Tooling
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/

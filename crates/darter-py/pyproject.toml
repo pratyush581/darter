@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "darter"
+version = "0.1.0"
+description = "Darter: small, fast, dead-easy async web framework (Rust core)."
+requires-python = ">=3.10"
+
+[tool.maturin]
+# The extension is installed as darter._core next to the pure-Python package.
+module-name = "darter._core"
+features = ["pyo3/extension-module"]

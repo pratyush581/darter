@@ -1,0 +1,570 @@
+"""HTTP/1.1 server, Request and Response.
+
+Single asyncio event loop, no thread-per-connection: reads are event-driven,
+per-connection state is a few small buffers, writes are drained (so senders
+get real backpressure). Streaming request bodies (uploads) and streaming
+response bodies (SSE, file downloads, proxied LLM tokens) are first-class.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import urllib.parse
+from email.utils import formatdate
+from typing import Any, AsyncIterator, Iterable, Optional, Union
+
+__all__ = ["Headers", "Request", "Response", "HTTPServer"]
+
+MAX_LINE = 16 * 1024
+MAX_HEADERS = 128
+DEFAULT_MAX_BODY = 1 * 1024 * 1024  # buffered request bodies
+
+REASONS = {
+    100: "Continue", 101: "Switching Protocols", 200: "OK", 201: "Created",
+    202: "Accepted", 204: "No Content", 206: "Partial Content", 301: "Moved Permanently",
+    302: "Found", 303: "See Other", 304: "Not Modified", 307: "Temporary Redirect",
+    308: "Permanent Redirect", 400: "Bad Request", 401: "Unauthorized",
+    403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 406: "Not Acceptable",
+    408: "Request Timeout", 409: "Conflict", 410: "Gone", 413: "Payload Too Large",
+    415: "Unsupported Media Type", 416: "Range Not Satisfiable",
+    422: "Unprocessable Entity", 429: "Too Many Requests", 499: "Client Closed Request",
+    500: "Internal Server Error", 501: "Not Implemented", 502: "Bad Gateway",
+    503: "Service Unavailable", 504: "Gateway Timeout",
+}
+
+
+class Headers:
+    """Case-insensitive, multi-value header mapping."""
+
+    __slots__ = ("_d",)
+
+    def __init__(self, items: Iterable[tuple[str, str]] = ()) -> None:
+        self._d: dict[str, list[str]] = {}
+        for key, value in items:
+            self.add(key, value)
+
+    def add(self, key: str, value: str) -> None:
+        self._d.setdefault(key.lower(), []).append(value)
+
+    def get(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        values = self._d.get(key.lower())
+        return values[0] if values else default
+
+    def get_all(self, key: str) -> list[str]:
+        return list(self._d.get(key.lower(), ()))
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and key.lower() in self._d
+
+    def items(self) -> Iterable[tuple[str, str]]:
+        for key, values in self._d.items():
+            for value in values:
+                yield key, value
+
+    def __iter__(self) -> Iterable[str]:
+        return iter(self._d.keys())
+
+    def __len__(self) -> int:
+        return sum(len(v) for v in self._d.values())
+
+    def __repr__(self) -> str:  # pragma: no cover
+        return f"Headers({dict(self.items())!r})"
+
+
+def parse_cookies(header: str) -> dict[str, str]:
+    cookies: dict[str, str] = {}
+    for part in header.split(";"):
+        if "=" in part:
+            name, _, value = part.partition("=")
+            cookies[name.strip()] = urllib.parse.unquote(value.strip())
+    return cookies
+
+
+class Request:
+    """One HTTP request. Route params land in `path_params`."""
+
+    __slots__ = (
+        "method", "path", "raw_query", "version", "headers", "query", "cookies",
+        "path_params", "body", "_body_reader", "app", "start_time", "state",
+        "client_addr", "route_kwargs",
+    )
+
+    def __init__(self, method: str, target: str, version: str, headers: Headers,
+                 *, body: bytes = b"", body_reader: Optional["_BodyReader"] = None,
+                 client_addr: tuple[str, int] | None = None) -> None:
+        self.method = method.upper()
+        self.version = version
+        self.headers = headers
+        self.client_addr = client_addr
+        self.path_params: dict[str, Any] = {}
+        self.route_kwargs: dict[str, Any] = {}
+        self.state: dict[str, Any] = {}
+        self.start_time = time.monotonic()
+        self._body_reader = body_reader
+        self.body: bytes = body
+        self.app = None
+
+        path, _, raw_query = target.partition("?")
+        # Normalise e.g. "/a//b" lightly; keep decoding to the router.
+        self.path = urllib.parse.unquote(path) or "/"
+        self.raw_query = raw_query
+        self.query = {
+            k: v for k, v in urllib.parse.parse_qsl(raw_query, keep_blank_values=True)
+        }
+        cookie_header = headers.get("cookie", "")
+        self.cookies = parse_cookies(cookie_header) if cookie_header else {}
+
+    @property
+    def host(self) -> Optional[str]:
+        return self.headers.get("host")
+
+    @property
+    def content_type(self) -> Optional[str]:
+        return self.headers.get("content-type")
+
+    def header(self, name: str, default: Optional[str] = None) -> Optional[str]:
+        return self.headers.get(name, default)
+
+    def last_event_id(self) -> Optional[str]:
+        return self.headers.get("last-event-id")
+
+    async def body_stream(self) -> AsyncIterator[bytes]:
+        """Yield the request body in chunks (works buffered or streaming)."""
+        if self._body_reader is not None:
+            while True:
+                chunk = await self._body_reader.read()
+                if not chunk:
+                    return
+                yield chunk
+        else:
+            if self.body:
+                yield self.body
+
+    async def text(self, encoding: str = "utf-8") -> str:
+        if self._body_reader is not None:
+            chunks = [chunk async for chunk in self.body_stream()]
+            return b"".join(chunks).decode(encoding)
+        return self.body.decode(encoding)
+
+    async def json(self) -> Any:
+        return json.loads(await self.text())
+
+    async def form(self) -> dict[str, str]:
+        ctype = (self.content_type or "").split(";")[0].strip()
+        if ctype != "application/x-www-form-urlencoded":
+            raise ValueError("not a urlencoded form body")
+        text = await self.text()
+        return {k: v for k, v in urllib.parse.parse_qsl(text, keep_blank_values=True)}
+
+    def __repr__(self) -> str:  # pragma: no cover
+        return f"<Request {self.method} {self.path}>"
+
+
+class _BodyReader:
+    """Reads a streaming request body from the connection."""
+
+    def __init__(self, reader: asyncio.StreamReader, content_length: Optional[int],
+                 chunked: bool) -> None:
+        self._reader = reader
+        self._remaining = content_length if content_length is not None else 0
+        self._chunked = chunked
+        self._chunk_remaining = 0
+        self._done = False
+
+    async def read(self, size: int = 65536) -> bytes:
+        if self._done or size <= 0:
+            return b""
+        if self._chunked:
+            return await self._read_chunked(size)
+        if self._remaining <= 0:
+            self._done = True
+            return b""
+        want = min(size, self._remaining)
+        chunk = await self._reader.readexactly(want)
+        self._remaining -= want
+        if self._remaining == 0:
+            self._done = True
+        return chunk
+
+    async def _read_chunked(self, size: int) -> bytes:
+        if self._chunk_remaining == 0:
+            line = await self._reader.readline()
+            if not line:
+                self._done = True
+                return b""
+            try:
+                chunk_len = int(line.strip().split(b";")[0], 16)
+            except ValueError as exc:
+                raise asyncio.InvalidStateError("bad chunk size") from exc
+            if chunk_len == 0:
+                # consume trailers
+                while True:
+                    trailer = await self._reader.readline()
+                    if not trailer or trailer == b"\r\n":
+                        break
+                self._done = True
+                return b""
+            self._chunk_remaining = chunk_len
+        want = min(size, self._chunk_remaining)
+        chunk = await self._reader.readexactly(want)
+        self._chunk_remaining -= want
+        if self._chunk_remaining == 0:
+            await self._reader.readexactly(2)  # CRLF after chunk
+        return chunk
+
+
+class Response:
+    """A response: fixed body, or an async-iterable stream."""
+
+    def __init__(self, body: Union[bytes, str] = b"", status: int = 200,
+                 headers: Optional[dict[str, str]] = None,
+                 content_type: Optional[str] = None) -> None:
+        self.status = status
+        self.headers: list[tuple[str, str]] = [(k, v) for k, v in (headers or {}).items()]
+        self._set_cookies: list[str] = []
+        self.body: Optional[bytes] = None
+        self.stream: Optional[AsyncIterator[bytes]] = None
+        if content_type:
+            self.headers.append(("content-type", content_type))
+        if isinstance(body, str):
+            if content_type is None:
+                self.headers.append(("content-type", "text/plain; charset=utf-8"))
+            self.body = body.encode("utf-8")
+        elif body:
+            self.body = body
+            if content_type is None:
+                self.headers.append(("content-type", "application/octet-stream"))
+
+    # -- construction helpers ---------------------------------------------
+    @classmethod
+    def json(cls, data: Any, status: int = 200,
+             headers: Optional[dict[str, str]] = None) -> "Response":
+        return cls(json.dumps(data).encode(), status=status, headers=headers,
+                   content_type="application/json")
+
+    @classmethod
+    def text(cls, value: str, status: int = 200,
+             headers: Optional[dict[str, str]] = None) -> "Response":
+        return cls(value, status=status, headers=headers)
+
+    @classmethod
+    def html(cls, value: str, status: int = 200,
+             headers: Optional[dict[str, str]] = None) -> "Response":
+        return cls(value, status=status, headers=headers,
+                   content_type="text/html; charset=utf-8")
+
+    @classmethod
+    def redirect(cls, location: str, status: int = 302) -> "Response":
+        return cls(b"", status=status, headers={"location": location})
+
+    @classmethod
+    def stream(cls, source: Union[AsyncIterator[Union[bytes, str]],
+                                  Callable[[], AsyncIterator[Union[bytes, str]]]],
+               status: int = 200, headers: Optional[dict[str, str]] = None,
+               content_type: Optional[str] = None) -> "Response":
+        if callable(source):
+            source = source()
+        resp = cls(b"", status=status, headers=headers, content_type=content_type)
+        resp.body = None
+        resp.stream = _encode_stream(source)
+        return resp
+
+    @classmethod
+    def empty(cls, status: int = 204, headers: Optional[dict[str, str]] = None) -> "Response":
+        return cls(b"", status=status, headers=headers)
+
+    # -- cookies -----------------------------------------------------------
+    def set_cookie(self, name: str, value: str, *, path: str = "/", max_age: Optional[int] = None,
+                   http_only: bool = True, secure: bool = False,
+                   same_site: Optional[str] = None) -> None:
+        parts = [f"{name}={urllib.parse.quote(value)}", f"Path={path}"]
+        if max_age is not None:
+            parts.append(f"Max-Age={max_age}")
+        if same_site:
+            parts.append(f"SameSite={same_site}")
+        if secure:
+            parts.append("Secure")
+        if http_only:
+            parts.append("HttpOnly")
+        self._set_cookies.append("; ".join(parts))
+
+    def header(self, name: str) -> Optional[str]:
+        low = name.lower()
+        for key, value in self.headers:
+            if key.lower() == low:
+                return value
+        return None
+
+    def __repr__(self) -> str:  # pragma: no cover
+        kind = "stream" if self.stream else f"{len(self.body or b'')}b"
+        return f"<Response {self.status} {kind}>"
+
+
+async def _encode_stream(source: AsyncIterator[Union[bytes, str]]) -> AsyncIterator[bytes]:
+    async for chunk in source:
+        if isinstance(chunk, str):
+            yield chunk.encode("utf-8")
+        else:
+            yield chunk
+
+
+class HTTPServer:
+    """The asyncio HTTP/1.1 server. One task per connection, no shared locks."""
+
+    def __init__(self, app: Any, *, idle_timeout: float = 65.0,
+                 header_timeout: float = 10.0) -> None:
+        self.app = app
+        self.idle_timeout = idle_timeout
+        self.header_timeout = header_timeout
+
+    async def start(self, host: str = "127.0.0.1", port: int = 8000) -> asyncio.AbstractServer:
+        return await asyncio.start_server(
+            self._handle_connection, host, port, limit=MAX_LINE, reuse_address=True,
+        )
+
+    async def _handle_connection(self, reader: asyncio.StreamReader,
+                                 writer: asyncio.StreamWriter) -> None:
+        app = self.app
+        if not app.shedder.admit():
+            try:
+                writer.write(b"HTTP/1.1 503 Service Unavailable\r\n"
+                             b"Connection: close\r\nContent-Length: 0\r\n\r\n")
+                await writer.drain()
+            finally:
+                writer.close()
+            return
+        peer = writer.get_extra_info("peername")
+        try:
+            keep_alive = True
+            first = True
+            while keep_alive:
+                timeout = self.header_timeout if first else self.idle_timeout
+                first = False
+                try:
+                    request = await asyncio.wait_for(
+                        self._read_head(reader, writer), timeout=timeout)
+                except (asyncio.TimeoutError, asyncio.IncompleteReadError,
+                        ConnectionError, asyncio.LimitOverrunError):
+                    break
+                if request is None:
+                    break
+
+                keep_alive = self._wants_keep_alive(request)
+                route, params, allowed = app.router.resolve(request.method, request.path)
+                if route is None:
+                    if request.method == "OPTIONS" and allowed:
+                        response = Response.empty(200, headers={"allow": ", ".join(allowed)})
+                    elif allowed:
+                        from .errors import MethodNotAllowed
+                        response = app.translate_error(
+                            MethodNotAllowed(headers={"allow": ", ".join(allowed)})
+                        )
+                    else:
+                        from .errors import NotFound
+                        response = app.translate_error(NotFound())
+                    # The request body has not been consumed. Closing avoids
+                    # treating its bytes as the next keep-alive request line.
+                    response.headers.append(("connection", "close"))
+                    await self._send(writer, request, response)
+                    return
+
+                streaming_body = getattr(route, "stream_body", False)
+                request.path_params = params or {}
+                if streaming_body:
+                    keep_alive = False  # unread streamed bodies cannot be reused safely
+                body_error = None
+                if streaming_body:
+                    request._body_reader = _BodyReader(reader, self._content_length(request),
+                                                       self._is_chunked(request))
+                else:
+                    try:
+                        request.body = await self._read_body(
+                            reader, request, getattr(app, "max_body", DEFAULT_MAX_BODY))
+                    except asyncio.IncompleteReadError:
+                        break
+                    except _BodyTooLarge:
+                        body_error = "too_large"
+                    except ValueError:
+                        body_error = "bad_body"
+                if body_error:
+                    from .errors import PayloadTooLarge
+                    response = app.translate_error(PayloadTooLarge())
+                    response.headers.append(("connection", "close"))
+                    await self._send(writer, request, response)
+                    return
+
+                response = await app.dispatch(request, route, reader, writer)
+                if response is None:  # connection was upgraded (websocket)
+                    return
+                if response.stream is not None:
+                    keep_alive = False  # streamed until close for simplicity
+                if not keep_alive and response.header("connection") is None:
+                    response.headers.append(("connection", "close"))
+                await self._send(writer, request, response)
+                if keep_alive and response.stream is None:
+                    continue
+                break
+        finally:
+            app.shedder.release()
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    # -- reading -----------------------------------------------------------
+    async def _read_head(self, reader: asyncio.StreamReader,
+                         writer: asyncio.StreamWriter) -> Optional[Request]:
+        line = await reader.readline()
+        if not line:
+            return None
+        parts = line.strip().decode("latin-1").split(" ")
+        if len(parts) != 3:
+            await self._quick_error(writer, 400, "malformed request line")
+            return None
+        method, target, version = parts
+        headers = Headers()
+        count = 0
+        while True:
+            hline = await reader.readline()
+            if not hline:
+                return None
+            if hline in (b"\r\n", b"\n"):
+                break
+            count += 1
+            if count > MAX_HEADERS:
+                await self._quick_error(writer, 400, "too many headers")
+                return None
+            name, _, value = hline.strip().decode("latin-1").partition(":")
+            if not name:
+                await self._quick_error(writer, 400, "bad header")
+                return None
+            headers.add(name.strip(), value.strip())
+        if headers.get("expect", "").lower() == "100-continue":
+            writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+            await writer.drain()
+        return Request(method, target, version, headers,
+                       client_addr=writer.get_extra_info("peername"))
+
+    @staticmethod
+    def _content_length(request: Request) -> Optional[int]:
+        value = request.headers.get("content-length")
+        if value is None:
+            return None
+        try:
+            length = int(value)
+        except ValueError:
+            return None
+        return max(length, 0)
+
+    @staticmethod
+    def _is_chunked(request: Request) -> bool:
+        transfer = request.headers.get("transfer-encoding", "")
+        return "chunked" in transfer.lower()
+
+    async def _read_body(self, reader: asyncio.StreamReader, request: Request,
+                         cap: int) -> bytes:
+        if self._is_chunked(request):
+            body_reader = _BodyReader(reader, None, True)
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = await body_reader.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > cap:
+                    raise _BodyTooLarge()
+                chunks.append(chunk)
+            return b"".join(chunks)
+        length = self._content_length(request) or 0
+        if length > cap:
+            raise _BodyTooLarge()
+        if length == 0:
+            return b""
+        return await reader.readexactly(length)
+
+    @staticmethod
+    def _wants_keep_alive(request: Request) -> bool:
+        connection = request.headers.get("connection", "").lower()
+        if request.version == "HTTP/1.0":
+            return "keep-alive" in connection
+        return "close" not in connection
+
+    # -- writing -----------------------------------------------------------
+    async def _quick_error(self, writer: asyncio.StreamWriter, status: int,
+                           message: str) -> None:
+        body = json.dumps({"error": message}).encode()
+        writer.write(
+            f"HTTP/1.1 {status} {REASONS.get(status, '')}\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\nContent-Type: application/json\r\n\r\n".encode()
+            + body)
+        await writer.drain()
+
+    async def _send(self, writer: asyncio.StreamWriter, request: Request,
+                    response: Response) -> None:
+        status_line = f"HTTP/1.1 {response.status} {REASONS.get(response.status, '')}\r\n"
+        out: list[bytes] = [status_line.encode("latin-1")]
+        seen = {name.lower() for name, _ in response.headers}
+        out.append(b"server: darter\r\n")
+        out.append(f"date: {formatdate(usegmt=True)}\r\n".encode())
+
+        is_head = request.method == "HEAD"
+        no_body_status = 100 <= response.status < 200 or response.status in (204, 304)
+        no_body = is_head or no_body_status
+        chunked = (response.stream is not None and not no_body
+                   and request.version == "HTTP/1.1")
+        if response.stream is not None and not no_body:
+            if chunked and "transfer-encoding" not in seen:
+                out.append(b"transfer-encoding: chunked\r\n")
+            elif not chunked and "connection" not in seen:
+                out.append(b"connection: close\r\n")
+        elif response.stream is None:
+            body = response.body or b""
+            if "content-length" not in seen and not no_body_status:
+                out.append(f"content-length: {len(body)}\r\n".encode())
+
+        for name, value in response.headers:
+            out.append(f"{name}: {value}\r\n".encode("latin-1"))
+        for cookie in response._set_cookies:
+            out.append(f"set-cookie: {cookie}\r\n".encode())
+        connection = request.headers.get("connection", "").lower()
+        if "connection" not in seen:
+            if request.version == "HTTP/1.0" or "close" in connection:
+                out.append(b"connection: close\r\n")
+            else:
+                out.append(b"connection: keep-alive\r\n")
+        out.append(b"\r\n")
+
+        writer.write(b"".join(out))
+
+        if no_body:
+            await writer.drain()
+            return
+
+        if response.stream is not None:
+            try:
+                async for chunk in response.stream:
+                    if not chunk:
+                        continue
+                    if chunked:
+                        writer.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                    else:
+                        writer.write(chunk)
+                    await writer.drain()
+            finally:
+                if chunked:
+                    writer.write(b"0\r\n\r\n")
+                    await writer.drain()
+            return
+
+        body = response.body or b""
+        if body:
+            writer.write(body)
+        await writer.drain()
+
+
+class _BodyTooLarge(Exception):
+    pass
