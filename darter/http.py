@@ -194,6 +194,8 @@ class _BodyReader:
             if not line:
                 self._done = True
                 return b""
+            if not line.endswith(b"\r\n"):
+                raise ValueError("bad chunk size line")
             try:
                 chunk_len = int(line.strip().split(b";")[0], 16)
             except ValueError as exc:
@@ -211,7 +213,9 @@ class _BodyReader:
         chunk = await self._reader.readexactly(want)
         self._chunk_remaining -= want
         if self._chunk_remaining == 0:
-            await self._reader.readexactly(2)  # CRLF after chunk
+            terminator = await self._reader.readexactly(2)
+            if terminator != b"\r\n":
+                raise ValueError("bad chunk terminator")
         return chunk
 
 
@@ -376,8 +380,11 @@ class HTTPServer:
                     keep_alive = False  # unread streamed bodies cannot be reused safely
                 body_error = None
                 if streaming_body:
-                    request._body_reader = _BodyReader(reader, self._content_length(request),
-                                                       self._is_chunked(request))
+                    try:
+                        length, chunked = self._body_framing(request)
+                        request._body_reader = _BodyReader(reader, length, chunked)
+                    except ValueError:
+                        body_error = "bad_body"
                 else:
                     try:
                         body_cap = getattr(app, "max_body", DEFAULT_MAX_BODY)
@@ -392,8 +399,9 @@ class HTTPServer:
                     except ValueError:
                         body_error = "bad_body"
                 if body_error:
-                    from .errors import PayloadTooLarge
-                    response = app.translate_error(PayloadTooLarge())
+                    from .errors import BadRequest, PayloadTooLarge
+                    exc = PayloadTooLarge() if body_error == "too_large" else BadRequest()
+                    response = app.translate_error(exc)
                     response.headers.append(("connection", "close"))
                     await self._send(writer, request, response)
                     return
