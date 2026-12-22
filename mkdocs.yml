@@ -1,0 +1,51 @@
+site_name: Darter
+site_description: The small, fast, dead-easy web framework with a Rust core and Pythonic API
+site_url: https://pratyush581.github.io/darter/
+repo_url: https://github.com/pratyush581/darter
+repo_name: pratyush581/darter
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - search.highlight
+  palette:
+    - scheme: default
+      primary: indigo
+      accent: indigo
+    - scheme: slate
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+
+markdown_extensions:
+  - admonition
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.tabbed:
+      alternate_style: true
+  - toc:
+      permalink: true
+
+nav:
+  - Home: index.md
+  - Getting started: getting-started.md
+  - Guide:
+      - HTTP core: http.md
+      - Websockets: websockets.md
+      - SSE: sse.md
+      - Uploads & downloads: files.md
+      - Dependency injection: di.md
+      - Config: config.md
+      - Runtime & background: runtime.md
+      - Scale & HA: scale.md
+  - Benchmarks: benchmarks.md
+  - API reference: api.md
+  - Project status: status.md

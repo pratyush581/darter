@@ -1,0 +1,5 @@
+fastapi>=0.115
+litestar>=2.12
+starlette>=0.40
+uvicorn>=0.30
+psutil>=5.9

@@ -1,0 +1,37 @@
+name: Benchmarks
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+jobs:
+  benchmark:
+    name: Benchmark vs FastAPI / Litestar / Starlette
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install wrk
+        continue-on-error: true
+        run: sudo apt-get update && sudo apt-get install -y wrk
+      - name: Install darter and benchmark dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e '.[yaml]' -r benchmarks/requirements.txt
+      - name: Run benchmarks
+        run: python benchmarks/compare.py --output benchmarks/results.md
+      - name: Connection soak (Darter)
+        continue-on-error: true
+        run: python benchmarks/soak.py --connections 5000 --output soak-results.md
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: |
+            benchmarks/results.md
+            soak-results.md

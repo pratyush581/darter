@@ -90,7 +90,14 @@ Real numbers, not claims:
   every push by the Benchmarks workflow (Darter's Rust core and Python engine
   vs FastAPI, Litestar and Starlette on the same runner): download the
   `benchmark-results` artifact from the newest Benchmarks run, or read the
-  rendered table in [docs/benchmarks.md](docs/benchmarks.md).
+  rendered table in [docs/benchmarks.md](docs/benchmarks.md). Run the same
+  comparison locally with:
+
+  ```bash
+  pip install -r benchmarks/requirements.txt
+  python benchmarks/compare.py --output benchmarks/results.md
+  ```
+
 - **Connection-scale soak** — marginal RSS per idle connection at 1K / 5K /
   N connections, the closest local proxy for the 8–16 KB/conn budget:
 
@@ -102,6 +109,12 @@ These are loopback measurements on shared runners; the 500K–1M live-connection
 target needs dedicated hardware. The architecture that scale runs on is in
 place: one event-driven task per connection with bounded buffers, shared-nothing
 SO_REUSEPORT workers, tiered load shedding, and streamed bodies end to end.
+
+<!-- BENCHMARK_RESULTS_START -->
+The latest measured table is written to `benchmarks/results.md` by the
+Benchmarks workflow; see the [benchmarks page](https://pratyush581.github.io/darter/benchmarks/)
+for the current numbers and methodology.
+<!-- BENCHMARK_RESULTS_END -->
 
 ## Documentation
 
@@ -120,26 +133,6 @@ Full guides, API reference and project status live at
 - [Benchmarks](https://pratyush581.github.io/darter/benchmarks/)
 - [API reference](https://pratyush581.github.io/darter/api/)
 - [Project status](https://pratyush581.github.io/darter/status/)
-
-## Benchmarks
-
-The benchmark harness compares Darter (Rust core and Python engine), FastAPI,
-Litestar and Starlette on identical routes in separate loopback processes, using
-`wrk` and an idle-connection RSS probe. Run it with:
-
-```bash
-pip install -r benchmarks/requirements.txt
-python benchmarks/compare.py --output benchmarks/results.md
-```
-
-`.github/workflows/benchmarks.yml` runs the same comparison on every push.
-
-<!-- BENCHMARK_RESULTS_START -->
-The latest measured table is written to `benchmarks/results.md` by the
-Benchmarks workflow; see the [benchmarks page](https://pratyush581.github.io/darter/benchmarks/)
-for the current numbers and methodology. These are loopback microbenchmarks on
-a shared CI runner, not a claim about 500K–1M live connections.
-<!-- BENCHMARK_RESULTS_END -->
 
 ## Example: resumable chat session
 
@@ -166,9 +159,9 @@ darter/               Python API (pure Python, stdlib only)
   router.py           router + typed path params
   websocket.py        ws framing, flow control, rooms
   sse.py files.py di.py config.py runtime.py sessions.py logs.py errors.py
-crates/darter-core/   Rust core: server, http1, router, ws, sse, multipart, shedding
+crates/darter-core/   Rust core: server, http1, router, ws, sse, multipart, shedding, io_uring
 crates/darter-py/     PyO3 bindings: Rust server driving Python handlers
-benchmarks/           compare.py + server.py (Darter vs FastAPI/Litestar/Starlette)
+benchmarks/           compare.py + soak.py + server.py (Darter vs FastAPI/Litestar/Starlette)
 docs/                 MkDocs Material site (GitHub Pages)
 tests/                pytest suite (real sockets; Rust bridge tests when built)
 .github/workflows/    CI, benchmarks, Pages docs
@@ -186,14 +179,17 @@ tests/                pytest suite (real sockets; Rust bridge tests when built)
 - **Python engine**: the reference implementation with the same API; also has
   streaming request bodies when a route opts into `stream_body=True`, the same
   shedding tiers, and the same SO_REUSEPORT worker supervisor/drain path.
-- **Not finished yet**: `io_uring`/batched syscalls, built-in durable session
-  backends (Redis/Postgres/file — `SessionStore.persist` is the hook and the
-  worker test uses a file-backed store), TLS/HTTP/2 in the Rust core, and
-  zero-copy file I/O. A real streaming-LLM passthrough path is wired in
-  `examples/chat.py` via `LLM_UPSTREAM_BASE_URL` and covered by a
+- **Not finished yet**: full per-connection `io_uring` reads/writes (accept
+  batching and batched writes are shipped behind the `io-uring` feature flag),
+  built-in durable session backends (Redis/Postgres/file — `SessionStore.persist`
+  is the hook and the worker test uses a file-backed store), TLS/HTTP/2 in the
+  Rust core, and zero-copy file I/O. A real streaming-LLM passthrough path is
+  wired in `examples/chat.py` via `LLM_UPSTREAM_BASE_URL` and covered by a
   fake-streaming-upstream integration test. The 500K–1M connection target
   needs dedicated hardware measurements; the current benchmark measures
-  loopback throughput and idle-connection RSS on a shared CI runner. See
+  loopback throughput and idle-connection RSS on a shared CI runner, and
+  `benchmarks/soak.py` measures marginal RSS per connection up to tens of
+  thousands of connections. See
   [Project status](https://pratyush581.github.io/darter/status/).
 
 ## License
