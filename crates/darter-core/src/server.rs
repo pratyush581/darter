@@ -22,10 +22,15 @@ pub struct ServerConfig {
     pub max_body: usize,
     pub header_timeout: Duration,
     pub idle_timeout: Duration,
+    /// Hard limit: at or above this busy count, new connections get an
+    /// immediate 503 (tier 2, minimal).
     pub max_connections: usize,
-    /// Load shedding: when the busy count reaches this fraction of
-    /// max_connections, new connections get 503 immediately (tier 1).
-    pub shed_at: f64,
+    /// Soft limit: at or above this busy count, the server is degraded
+    /// (tier 1) and new connections wait in the admission queue.
+    pub soft_limit: usize,
+    /// How long a connection may wait in the admission queue for a slot
+    /// before it is shed with 503.
+    pub queue_ttl: Duration,
 }
 
 impl Default for ServerConfig {
@@ -35,9 +40,75 @@ impl Default for ServerConfig {
             header_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(65),
             max_connections: 100_000,
-            shed_at: 0.95,
+            soft_limit: 50_000,
+            queue_ttl: Duration::from_secs(2),
         }
     }
+}
+
+/// The shedding tier for a given busy count: 0 full, 1 degraded, 2 minimal.
+fn load_level_of(busy: &AtomicUsize, config: &ServerConfig) -> u8 {
+    let current = busy.load(Ordering::Relaxed);
+    if current >= config.max_connections {
+        2
+    } else if current >= config.soft_limit {
+        1
+    } else {
+        0
+    }
+}
+
+/// Admission gate.
+///
+/// - below the soft limit: admitted immediately (tier 0)
+/// - between soft and hard: the connection waits in a short TTL queue for a
+///   slot to free up (tier 1); if the TTL expires it is shed with 503
+/// - at the hard limit: shed with 503 immediately (tier 2)
+async fn admit_connection(busy: &AtomicUsize, config: &ServerConfig) -> bool {
+    let mut current = busy.load(Ordering::Relaxed);
+    if current >= config.max_connections {
+        return false; // tier 2: immediate 503
+    }
+    if current < config.soft_limit && try_admit(busy, config.max_connections) {
+        return true; // tier 0: admitted
+    }
+    // tier 1: TTL admission queue
+    let deadline = tokio::time::Instant::now() + config.queue_ttl;
+    loop {
+        if try_admit(busy, config.max_connections) {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn try_admit(busy: &AtomicUsize, hard_limit: usize) -> bool {
+    loop {
+        let current = busy.load(Ordering::Relaxed);
+        if current >= hard_limit {
+            return false;
+        }
+        match busy.compare_exchange(
+            current,
+            current + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(_) => continue,
+        }
+    }
+}
+
+async fn reject_503(mut stream: TcpStream) {
+    let _ = stream
+        .write_all(
+            b"HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+        )
+        .await;
 }
 
 pub async fn serve(
@@ -53,25 +124,18 @@ pub async fn serve(
     };
     loop {
         let (stream, _peer) = listener.accept().await?;
-        let current = busy.load(Ordering::Relaxed);
-        let shedding = current as f64 >= config.max_connections as f64 * config.shed_at
-            || current >= config.max_connections;
-        if shedding {
-            let mut stream = stream;
-            let _ = stream
-                .write_all(
-                    b"HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
-                )
-                .await;
-            continue;
-        }
-        busy.fetch_add(1, Ordering::Relaxed);
         let router = router.clone();
         let config = config.clone();
         let limits = limits.clone();
         let busy = busy.clone();
         tokio::spawn(async move {
-            let _ = handle_connection(stream, router, config, limits).await;
+            // admission happens inside the task so the accept loop never
+            // blocks behind the TTL queue
+            if !admit_connection(&busy, &config).await {
+                reject_503(stream).await;
+                return;
+            }
+            let _ = handle_connection(stream, router, config, limits, busy.clone()).await;
             busy.fetch_sub(1, Ordering::Relaxed);
         });
     }
@@ -82,6 +146,7 @@ async fn handle_connection(
     router: Arc<Router>,
     config: ServerConfig,
     limits: HeadLimits,
+    busy: Arc<AtomicUsize>,
 ) -> io::Result<()> {
     stream.set_nodelay(true).ok();
     let (mut reader, mut writer) = stream.into_split();
@@ -105,6 +170,7 @@ async fn handle_connection(
         let (path, raw_query) = split_target(&head.target);
         let decoded_path = http1::percent_decode(&path);
         let query = http1::parse_query(&raw_query);
+        let level = load_level_of(&busy, &config);
 
         match router.resolve(&head.method, decoded_path.clone()) {
             Resolution::NotFound => {
@@ -133,7 +199,8 @@ async fn handle_connection(
                     http1::write_response(&mut writer, &mut response, false, false).await?;
                     return Ok(());
                 }
-                let request = build_request(head, decoded_path, raw_query, query, Vec::new(), params);
+                let request =
+                    build_request(head, decoded_path, raw_query, query, Vec::new(), params, level);
                 let ws = WebSocket::new(reader, writer);
                 match ws.accept(&request).await {
                     Ok(ws) => ws_handler(request, ws).await,
@@ -150,7 +217,7 @@ async fn handle_connection(
                 let cap = route_cap.unwrap_or(0).max(config.max_body);
                 return handle_streaming_request(
                     head, reader, writer, handler, params, decoded_path, raw_query,
-                    query, cap,
+                    query, cap, level,
                 )
                 .await;
             }
@@ -174,7 +241,8 @@ async fn handle_connection(
                     Ok(Err(_)) => return Ok(()),
                     Ok(Ok(body)) => body,
                 };
-                let request = build_request(head, decoded_path, raw_query, query, body, params);
+                let request =
+                    build_request(head, decoded_path, raw_query, query, body, params, level);
                 let mut response = handler(request).await;
                 let close_after = matches!(&response.body, crate::types::Body::Stream(_))
                     && !head_only
@@ -195,6 +263,7 @@ fn build_request(
     query: HashMap<String, String>,
     body: Vec<u8>,
     params: Vec<(String, String)>,
+    load_level: u8,
 ) -> Request {
     Request {
         method: head.method,
@@ -205,6 +274,7 @@ fn build_request(
         params,
         body,
         body_stream_rx: None,
+        load_level,
         version: head.version,
     }
 }
@@ -224,6 +294,7 @@ async fn handle_streaming_request(
     raw_query: String,
     query: HashMap<String, String>,
     cap: usize,
+    load_level: u8,
 ) -> io::Result<()> {
     if head
         .headers
@@ -253,6 +324,7 @@ async fn handle_streaming_request(
         params,
         body: Vec::new(),
         body_stream_rx: Some(std::sync::Arc::new(tokio::sync::Mutex::new(rx))),
+        load_level,
         version: head.version,
     };
     let mut response = handler(request).await;

@@ -68,6 +68,11 @@ impl PyRequest {
     }
 
     #[getter]
+    fn load_level(&self) -> u8 {
+        self.inner.load_level
+    }
+
+    #[getter]
     fn body<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         Ok(PyBytes::new(py, &self.inner.body))
     }
@@ -414,6 +419,8 @@ impl CoreServer {
         max_body: Option<usize>,
         max_connections: Option<usize>,
         idle_timeout: Option<f64>,
+        soft_limit: Option<usize>,
+        queue_ttl: Option<f64>,
     ) {
         if let Some(v) = max_body {
             self.config.max_body = v;
@@ -423,6 +430,12 @@ impl CoreServer {
         }
         if let Some(v) = idle_timeout {
             self.config.idle_timeout = std::time::Duration::from_secs_f64(v.max(0.0));
+        }
+        if let Some(v) = soft_limit {
+            self.config.soft_limit = v;
+        }
+        if let Some(v) = queue_ttl {
+            self.config.queue_ttl = std::time::Duration::from_secs_f64(v.max(0.0));
         }
     }
 

@@ -150,30 +150,57 @@ class Scheduler:
 
 
 class Shedder:
-    """Tiered load shedding: the server sheds new connections (503) at tier 1;
-    handlers read `app.shedder.level` to degrade further (full -> SSE-only ->
-    polling)."""
+    """Tiered load shedding, the same tiers as the Rust server.
 
-    def __init__(self, soft_limit: int = 50_000, hard_limit: int = 100_000) -> None:
+    - tier 0 (full): busy below the soft limit; admitted immediately
+    - tier 1 (degraded): busy between soft and hard; new connections wait in
+      a short TTL queue for a slot, then shed with 503 if it expires
+    - tier 2 (minimal): busy at the hard limit; immediate 503
+
+    `level` is the current tier; handlers read `request.load_level` (set per
+    request) or `app.load_level` (last observed) to degrade: full
+    (ws+agent) -> SSE-only -> polling.
+    """
+
+    def __init__(self, soft_limit: int = 50_000, hard_limit: int = 100_000,
+                 queue_ttl: float = 2.0) -> None:
         self.soft_limit = soft_limit
         self.hard_limit = hard_limit
+        self.queue_ttl = queue_ttl
         self._busy = 0
-        self.level = 0  # 0 full, 1 degraded, 2 minimal
+        self.level = 0
 
-    def admit(self) -> bool:
+    def _recompute(self) -> None:
+        if self._busy >= self.hard_limit:
+            self.level = 2
+        elif self._busy >= self.soft_limit:
+            self.level = 1
+        else:
+            self.level = 0
+
+    def _try_admit(self) -> bool:
         if self._busy >= self.hard_limit:
             return False
         self._busy += 1
-        if self._busy >= self.soft_limit:
-            self.level = 1
-        if self._busy >= int(self.hard_limit * 0.9):
-            self.level = 2
+        self._recompute()
         return True
+
+    async def admit(self) -> bool:
+        if self._busy >= self.hard_limit:
+            return False
+        if self._busy < self.soft_limit:
+            return self._try_admit()
+        deadline = time.monotonic() + self.queue_ttl
+        while True:
+            if self._try_admit():
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.01)
 
     def release(self) -> None:
         self._busy = max(0, self._busy - 1)
-        if self._busy < int(self.hard_limit * 0.9):
-            self.level = 2 if self._busy >= self.soft_limit else 0
+        self._recompute()
 
 
 class _UpstreamBodyReader:

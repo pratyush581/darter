@@ -48,6 +48,9 @@ class App:
         self.error_handlers = ErrorHandlerRegistry()
         self.logger = Logger("darter", level=level_from_env(log_level or "info"))
         self.shedder = Shedder()
+        # last observed shedding tier (0 full, 1 degraded, 2 minimal);
+        # handlers prefer request.load_level, which is per-request accurate
+        self.load_level = 0
         self.sessions = SessionStore()
         self.scheduler = Scheduler(self.logger)
         self.max_body = max_body
@@ -200,9 +203,11 @@ class App:
 
     async def _dispatch_http(self, request: Request, route: Route) -> Response:
         started = time.monotonic()
+        # tier observed by this request; handlers degrade on request.load_level
+        self.load_level = int(getattr(request, "load_level", 0) or 0)
         request_id = uuid.uuid4().hex[:12]
         bound = self.logger.bind(request_id=request_id, method=request.method,
-                                 path=request.path)
+                                 path=request.path, load_level=self.load_level)
         try:
             self._check_upload(request, route)
             kwargs = await self._build_kwargs(request, route)
@@ -426,7 +431,13 @@ class App:
                 core_server.add_route(route.method, route.path,
                                       stream_body=bool(getattr(route, "stream_body", False)))
         self._run_startup_sync()
-        core_server.configure(max_body=self.max_body, idle_timeout=65.0)
+        core_server.configure(
+            max_body=self.max_body,
+            max_connections=self.shedder.hard_limit,
+            idle_timeout=65.0,
+            soft_limit=self.shedder.soft_limit,
+            queue_ttl=self.shedder.queue_ttl,
+        )
         if self.scheduler._jobs:
             # scheduled jobs run on the background thread's loop, since the
             # Rust engine owns the main loop
@@ -451,6 +462,7 @@ class App:
         )
         request.query = dict(py_request.query)
         request.path_params = dict(py_request.params)
+        request.load_level = int(getattr(py_request, "load_level", 0) or 0)
         request.app = self
         if py_request.has_body_stream:
             # streaming route on the Rust core: the body arrives chunk by

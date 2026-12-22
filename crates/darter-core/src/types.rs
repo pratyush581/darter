@@ -16,7 +16,9 @@ pub type SharedBodyRx =
 
 /// A parsed request. `body` holds the buffered body; for routes registered
 /// as streaming (`Router::add_streaming`), `body_stream_rx` carries the
-/// live chunk stream instead and `body` is empty.
+/// live chunk stream instead and `body` is empty. `load_level` is the
+/// server's shedding tier when this request was dispatched: 0 full,
+/// 1 degraded (over the soft limit), 2 minimal (at the hard limit).
 #[derive(Debug, Clone)]
 pub struct Request {
     pub method: String,
@@ -27,6 +29,7 @@ pub struct Request {
     pub params: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub body_stream_rx: Option<SharedBodyRx>,
+    pub load_level: u8,
     pub version: (u8, u8),
 }
 

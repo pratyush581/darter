@@ -88,13 +88,14 @@ class Request:
     __slots__ = (
         "method", "path", "raw_query", "version", "headers", "query", "cookies",
         "path_params", "body", "_body_reader", "app", "start_time", "state",
-        "client_addr", "route_kwargs",
+        "client_addr", "route_kwargs", "load_level",
     )
 
     def __init__(self, method: str, target: str, version: str, headers: Headers,
                  *, body: bytes = b"", body_reader: Optional["_BodyReader"] = None,
                  client_addr: tuple[str, int] | None = None) -> None:
         self.method = method.upper()
+        self.load_level = 0
         self.version = version
         self.headers = headers
         self.client_addr = client_addr
@@ -345,7 +346,9 @@ class HTTPServer:
     async def _handle_connection(self, reader: asyncio.StreamReader,
                                  writer: asyncio.StreamWriter) -> None:
         app = self.app
-        if not app.shedder.admit():
+        # admission gate: below soft -> immediate; soft..hard -> TTL queue;
+        # at hard -> 503 right away
+        if not await app.shedder.admit():
             try:
                 writer.write(b"HTTP/1.1 503 Service Unavailable\r\n"
                              b"Connection: close\r\nContent-Length: 0\r\n\r\n")
@@ -390,6 +393,7 @@ class HTTPServer:
 
                 streaming_body = getattr(route, "stream_body", False)
                 request.path_params = params or {}
+                request.load_level = app.shedder.level
                 if streaming_body:
                     keep_alive = False  # unread streamed bodies cannot be reused safely
                 body_error = None

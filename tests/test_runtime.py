@@ -78,17 +78,39 @@ async def test_scheduler_runs_jobs():
 
 
 async def test_shedder_tiers():
-    shedder = Shedder(soft_limit=10, hard_limit=20)
-    for _ in range(12):
-        assert shedder.admit()
-    assert shedder.level == 1  # degraded
-    for _ in range(8):
-        assert shedder.admit()
-    assert shedder.level == 2  # minimal
-    assert not shedder.admit()  # hard limit
+    shedder = Shedder(soft_limit=10, hard_limit=20, queue_ttl=0.05)
+    for _ in range(10):
+        assert await shedder.admit()
+    assert shedder.level == 1  # degraded (soft limit reached)
+    for _ in range(10):
+        assert await shedder.admit()
+    assert shedder.level == 2  # minimal (hard limit reached)
+    assert not await shedder.admit()  # hard limit: immediate 503
     for _ in range(21):
         shedder.release()
-    assert shedder.admit() and shedder.level == 0
+    assert shedder.level == 0 and await shedder.admit()
+
+
+async def test_shedder_ttl_queue_times_out():
+    shedder = Shedder(soft_limit=1, hard_limit=1, queue_ttl=0.05)
+    assert await shedder.admit()  # fills the hard limit
+    start = time.monotonic()
+    assert not await shedder.admit()  # queued past the TTL, then shed
+    assert time.monotonic() - start >= 0.05
+    assert shedder.level == 2
+
+
+async def test_shedder_ttl_queue_admits_on_release():
+    shedder = Shedder(soft_limit=1, hard_limit=1, queue_ttl=2.0)
+    assert await shedder.admit()
+
+    async def free_soon():
+        await asyncio.sleep(0.05)
+        shedder.release()
+
+    asyncio.get_running_loop().create_task(free_soon())
+    assert await shedder.admit()  # admitted when the slot freed inside the TTL
+    assert shedder.level == 1
 
 
 async def test_session_store_replay_and_trim():

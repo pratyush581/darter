@@ -24,6 +24,7 @@ fn request(method: &str, path: &str, body: &[u8]) -> Request {
         params: Vec::new(),
         body: body.to_vec(),
         body_stream_rx: None,
+        load_level: 0,
         version: (1, 1),
     }
 }
@@ -283,6 +284,137 @@ async fn streaming_request_body_enforces_cap() -> Result<()> {
     // rejected partway: the pump read two 64KB chunks (131072 > cap) before
     // the error arrived — not after buffering the whole body
     assert!(text.contains("131072:payload too large"), "{text}");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Load shedding: tiers, TTL admission queue, storms
+// ---------------------------------------------------------------------------
+
+async fn start_shedding_server(
+    soft: usize,
+    hard: usize,
+    ttl_ms: u64,
+) -> Result<u16> {
+    let mut router = Router::new();
+    router.add("GET", "/ok", |req| async move {
+        Response::new(200).text(format!("level={}", req.load_level))
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    tokio::spawn(serve(
+        listener,
+        Arc::new(router),
+        ServerConfig {
+            soft_limit: soft,
+            max_connections: hard,
+            queue_ttl: std::time::Duration::from_millis(ttl_ms),
+            ..Default::default()
+        },
+    ));
+    Ok(port)
+}
+
+async fn open_idle(port: u16) -> Result<tokio::net::TcpStream> {
+    tokio::net::TcpStream::connect(("127.0.0.1", port)).await
+}
+
+/// Sends one GET on a fresh connection (or on an already-open queued one).
+/// Write errors are tolerated: a shed connection is closed by the server
+/// before we write.
+async fn send_get_on(sock: &mut tokio::net::TcpStream) -> Result<String> {
+    let _ = sock
+        .write_all(b"GET /ok HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n")
+        .await;
+    let mut buf = Vec::new();
+    sock.read_to_end(&mut buf).await?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[tokio::test]
+async fn hard_limit_serves_503_immediately() -> Result<()> {
+    let port = start_shedding_server(4, 4, 200).await?;
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(open_idle(port).await?);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let mut sock = open_idle(port).await?;
+    let response = send_get_on(&mut sock).await?;
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn ttl_queue_admits_when_a_slot_frees() -> Result<()> {
+    let port = start_shedding_server(4, 4, 2000).await?;
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(open_idle(port).await?);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    // 5th connection enters the TTL queue (over soft, under hard)
+    let mut queued = open_idle(port).await?;
+    // a slot frees
+    held.remove(0);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let response = send_get_on(&mut queued).await?;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    // all 4 slots busy at dispatch -> minimal tier reported to the handler
+    assert!(response.contains("level=2"), "{response}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn ttl_queue_sheds_on_expiry() -> Result<()> {
+    let port = start_shedding_server(4, 4, 150).await?;
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(open_idle(port).await?);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let mut queued = open_idle(port).await?;
+    // no slot frees within the TTL
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let response = send_get_on(&mut queued).await?;
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn connection_storm_sheds_and_survives() -> Result<()> {
+    let port = start_shedding_server(5, 10, 200).await?;
+    let mut handles = Vec::new();
+    for _ in 0..20 {
+        handles.push(tokio::spawn(async move {
+            let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            send_get_on(&mut sock).await.unwrap()
+        }));
+    }
+    let mut ok = 0;
+    let mut shed = 0;
+    let mut other = 0;
+    for handle in handles {
+        let response = handle.await?;
+        if response.starts_with("HTTP/1.1 200") {
+            ok += 1;
+        } else if response.starts_with("HTTP/1.1 503") {
+            shed += 1;
+        } else {
+            other += 1;
+        }
+    }
+    // every connection got a verdict; the server never hung or dropped one
+    assert_eq!(ok + shed, 20, "unexpected responses: {other}");
+    assert_eq!(other, 0);
+    // once the storm drains, the server is fully available again
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let mut sock = open_idle(port).await?;
+    let response = send_get_on(&mut sock).await?;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("level=0"), "{response}");
     Ok(())
 }
 
