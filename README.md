@@ -134,6 +134,11 @@ Full guides, API reference and project status live at
 - [API reference](https://pratyush581.github.io/darter/api/)
 - [Project status](https://pratyush581.github.io/darter/status/)
 
+The Docs workflow builds the site on every push and deploys from `main` to
+GitHub Pages. One-time setup in the repository: **Settings → Pages → Build and
+deployment → Source: GitHub Actions** (the Actions token cannot create the
+Pages site itself).
+
 ## Example: resumable chat session
 
 Every session is an append-only event log (`darter.sessions.SessionStore`). A
@@ -181,8 +186,8 @@ tests/                pytest suite (real sockets; Rust bridge tests when built)
   shedding tiers, and the same SO_REUSEPORT worker supervisor/drain path.
 - **Not finished yet**: full per-connection `io_uring` reads/writes (accept
   batching and batched writes are shipped behind the `io-uring` feature flag),
-  built-in durable session backends (Redis/Postgres/file — `SessionStore.persist`
-  is the hook and the worker test uses a file-backed store), TLS/HTTP/2 in the
+  Redis/Postgres session adapters (the built-in append-only file backend shares
+  durable logs across workers on one filesystem), TLS/HTTP/2 in the
   Rust core, and zero-copy file I/O. A real streaming-LLM passthrough path is
   wired in `examples/chat.py` via `LLM_UPSTREAM_BASE_URL` and covered by a
   fake-streaming-upstream integration test. The 500K–1M connection target

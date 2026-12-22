@@ -93,6 +93,14 @@ mkdocs serve     # local preview at http://127.0.0.1:8000
 mkdocs build     # static site in site/
 ```
 
+## Publish docs
+
+The `Docs` workflow builds the MkDocs site on every push and uploads the Pages
+artifact. To deploy it, enable GitHub Pages once in the repository:
+**Settings → Pages → Build and deployment → Source: GitHub Actions**. The
+Actions `GITHUB_TOKEN` cannot create the Pages site itself, so the deploy job
+runs on `main` once that setting is on (and on `workflow_dispatch`).
+
 ## Benchmarks
 
 ```bash
