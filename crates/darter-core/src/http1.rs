@@ -314,7 +314,7 @@ pub async fn write_response<W: AsyncWrite + Unpin>(
     }
 }
 
-fn http_date() -> String {
+pub fn http_date() -> String {
     // RFC 7231 date without pulling chrono: seconds-precision UTC from the
     // unix epoch is enough for a Date header.
     let now = std::time::SystemTime::now()

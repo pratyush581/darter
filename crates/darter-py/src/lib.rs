@@ -29,7 +29,7 @@ type SharedWs = Arc<tokio::sync::Mutex<ws::WebSocket<
 // Python-facing request/response objects
 // ---------------------------------------------------------------------------
 
-#[pyclass]
+#[pyclass(skip_from_py_object)]
 #[derive(Clone)]
 pub struct PyRequest {
     pub inner: Request,
@@ -298,9 +298,10 @@ impl PyWebSocket {
         &self,
         py: Python<'py>,
         code: u16,
-        reason: String,
+        reason: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ws = self.ws.clone();
+        let reason = reason.to_string();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             ws.lock().await.close(code, &reason).await.map_err(py_err)?;
             Ok(())
