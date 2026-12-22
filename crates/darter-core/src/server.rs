@@ -31,6 +31,10 @@ pub struct ServerConfig {
     /// How long a connection may wait in the admission queue for a slot
     /// before it is shed with 503.
     pub queue_ttl: Duration,
+    /// Grace period for in-flight connections after "stop accepting" —
+    /// workers drain on SIGTERM / a shutdown signal, finish what they are
+    /// serving (bounded by this), then exit.
+    pub drain_grace: Duration,
 }
 
 impl Default for ServerConfig {
@@ -42,7 +46,69 @@ impl Default for ServerConfig {
             max_connections: 100_000,
             soft_limit: 50_000,
             queue_ttl: Duration::from_secs(2),
+            drain_grace: Duration::from_secs(10),
         }
+    }
+}
+
+/// Binds a listener with SO_REUSEPORT so several worker processes can share
+/// one port; the kernel load-balances accepts across them. Falls back to a
+/// plain bind where SO_REUSEPORT does not exist.
+pub fn bind_reuseport(host: &str, port: u16) -> io::Result<std::net::TcpListener> {
+    let address: std::net::SocketAddr = format!("{host}:{port}")
+        .parse()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    #[cfg(unix)]
+    {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let socket = Socket::new(Domain::for_address(address), Type::STREAM, Some(Protocol::TCP))?;
+        socket.set_reuse_port(true)?;
+        socket.set_reuse_address(true)?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&address.into())?;
+        socket.listen(1024)?;
+        Ok(socket.into())
+    }
+    #[cfg(not(unix))]
+    {
+        let listener = std::net::TcpListener::bind(address)?;
+        listener.set_nonblocking(true)?;
+        Ok(listener)
+    }
+}
+
+/// Resolves when either the optional shutdown channel fires or SIGTERM
+/// arrives (unix). Never resolves when neither exists.
+async fn wait_for_shutdown(
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+) {
+    let shutdown_wait = async {
+        if let Some(receiver) = &shutdown {
+            let mut receiver = receiver.clone();
+            if *receiver.borrow() {
+                return;
+            }
+            let _ = receiver.changed().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    {
+        let sigterm_wait = async {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut sigterm = signal(SignalKind::terminate())
+                .expect("install SIGTERM handler");
+            let _ = sigterm.recv().await;
+        };
+        tokio::select! {
+            _ = shutdown_wait => {}
+            _ = sigterm_wait => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        shutdown_wait.await;
     }
 }
 
@@ -116,29 +182,60 @@ pub async fn serve(
     router: Arc<Router>,
     config: ServerConfig,
 ) -> io::Result<()> {
+    serve_with_shutdown(listener, router, config, None).await
+}
+
+/// Like `serve`, but stops accepting and drains in-flight connections when
+/// the optional shutdown channel fires or SIGTERM arrives. Used by the
+/// worker runner for zero-downtime handover: successors share the port via
+/// SO_REUSEPORT while draining workers finish what they are serving.
+pub async fn serve_with_shutdown(
+    listener: TcpListener,
+    router: Arc<Router>,
+    config: ServerConfig,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+) -> io::Result<()> {
     let busy = Arc::new(AtomicUsize::new(0));
+    let in_flight = Arc::new(AtomicUsize::new(0));
     let limits = HeadLimits {
         max_line: 16 * 1024,
         max_headers: 128,
         max_body: config.max_body,
     };
     loop {
-        let (stream, _peer) = listener.accept().await?;
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            _ = wait_for_shutdown(shutdown.clone()) => break,
+        };
+        let (stream, _peer) = accepted?;
         let router = router.clone();
         let config = config.clone();
         let limits = limits.clone();
         let busy = busy.clone();
+        let in_flight = in_flight.clone();
+        in_flight.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
             // admission happens inside the task so the accept loop never
             // blocks behind the TTL queue
             if !admit_connection(&busy, &config).await {
                 reject_503(stream).await;
+                in_flight.fetch_sub(1, Ordering::Relaxed);
                 return;
             }
             let _ = handle_connection(stream, router, config, limits, busy.clone()).await;
             busy.fetch_sub(1, Ordering::Relaxed);
+            in_flight.fetch_sub(1, Ordering::Relaxed);
         });
     }
+    // drain: finish in-flight connections, bounded by the grace period
+    let deadline = tokio::time::Instant::now() + config.drain_grace;
+    while in_flight.load(Ordering::Relaxed) > 0 {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
 }
 
 async fn handle_connection(

@@ -442,7 +442,18 @@ impl CoreServer {
     /// Blocking serve. Call from the app's entry point; the Rust event loop
     /// owns everything from here. The GIL is released while serving, so
     /// Python handlers run normally on the tokio runtime's threads.
-    fn serve(&self, py: Python<'_>, host: &str, port: u16) -> PyResult<()> {
+    /// With `reuse_port`, the listener binds with SO_REUSEPORT so several
+    /// worker processes can share the port; SIGTERM drains in-flight
+    /// connections and exits.
+    #[pyo3(signature = (host, port, reuse_port=false, drain_grace=None))]
+    fn serve(
+        &self,
+        py: Python<'_>,
+        host: &str,
+        port: u16,
+        reuse_port: bool,
+        drain_grace: Option<f64>,
+    ) -> PyResult<()> {
         // Clone everything we need; `allow_threads` forbids holding pyclass
         // borrows across the release.
         let routes = self.routes.clone();
@@ -451,7 +462,18 @@ impl CoreServer {
             .clone()
             .ok_or_else(|| PyRuntimeError::new_err("set_http_entry first"))?;
         let ws_entry = self.ws_entry.clone();
-        let config = self.config.clone();
+        let mut config = self.config.clone();
+        if let Some(grace) = drain_grace {
+            config.drain_grace = std::time::Duration::from_secs_f64(grace.max(0.0));
+        }
+        let std_listener = if reuse_port {
+            Some(
+                darter_core::server::bind_reuseport(host, port)
+                    .map_err(|e| PyRuntimeError::new_err(format!("bind {host}:{port}: {e}")))?,
+            )
+        } else {
+            None
+        };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -461,9 +483,13 @@ impl CoreServer {
             let router = Arc::new(build_router(routes, http_entry, ws_entry)?);
             let address = format!("{host}:{port}");
             pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
-                let listener = tokio::net::TcpListener::bind(&address)
-                    .await
-                    .map_err(|e| PyRuntimeError::new_err(format!("bind {address}: {e}")))?;
+                let listener = match std_listener {
+                    Some(std_listener) => tokio::net::TcpListener::from_std(std_listener)
+                        .map_err(|e| PyRuntimeError::new_err(format!("listen {address}: {e}")))?,
+                    None => tokio::net::TcpListener::bind(&address)
+                        .await
+                        .map_err(|e| PyRuntimeError::new_err(format!("bind {address}: {e}")))?,
+                };
                 darter_core::server::serve(listener, router, config)
                     .await
                     .map_err(|e| PyRuntimeError::new_err(e.to_string()))

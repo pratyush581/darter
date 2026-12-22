@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import time
 import urllib.parse
 from email.utils import formatdate
@@ -330,21 +331,45 @@ async def _encode_stream(source: AsyncIterator[Union[bytes, str]]) -> AsyncItera
 
 
 class HTTPServer:
-    """The asyncio HTTP/1.1 server. One task per connection, no shared locks."""
+    """The asyncio HTTP/1.1 server. One task per connection, no shared locks.
+
+    `in_flight` counts live connections; the drain path uses it to wait for
+    in-flight requests before a worker exits.
+    """
 
     def __init__(self, app: Any, *, idle_timeout: float = 65.0,
                  header_timeout: float = 10.0) -> None:
         self.app = app
         self.idle_timeout = idle_timeout
         self.header_timeout = header_timeout
+        self.in_flight = 0
 
-    async def start(self, host: str = "127.0.0.1", port: int = 8000) -> asyncio.AbstractServer:
+    async def start(self, host: str = "127.0.0.1", port: int = 8000,
+                    reuse_port: bool = False) -> asyncio.AbstractServer:
+        """Starts the server. With `reuse_port` (POSIX), the listener binds
+        with SO_REUSEPORT so several worker processes can share one port."""
+        if reuse_port and hasattr(socket, "SO_REUSEPORT"):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            sock.bind((host, port))
+            sock.listen(1024)
+            return await asyncio.start_server(
+                self._handle_connection, sock=sock, limit=MAX_LINE,
+            )
         return await asyncio.start_server(
             self._handle_connection, host, port, limit=MAX_LINE, reuse_address=True,
         )
 
     async def _handle_connection(self, reader: asyncio.StreamReader,
                                  writer: asyncio.StreamWriter) -> None:
+        self.in_flight += 1
+        try:
+            await self._serve_connection(reader, writer)
+        finally:
+            self.in_flight -= 1
+
+    async def _serve_connection(self, reader: asyncio.StreamReader,
+                                writer: asyncio.StreamWriter) -> None:
         app = self.app
         # admission gate: below soft -> immediate; soft..hard -> TTL queue;
         # at hard -> 503 right away

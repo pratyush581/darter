@@ -8,6 +8,7 @@ description = "Darter web framework core: HTTP/1.1 server, router, websocket, SS
 [dependencies]
 tokio = { workspace = true }
 futures-core = "0.3"
+socket2 = "0.5"
 
 [dev-dependencies]
 futures-util = "0.3"

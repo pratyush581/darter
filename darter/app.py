@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import signal
 import time
 import uuid
 from typing import Any, Callable, Iterable, Optional, Sequence
@@ -377,15 +378,19 @@ class App:
     def has_rust_core(self) -> bool:
         return rust_core is not None
 
-    async def serve(self, host: str = "127.0.0.1", port: int = 8000) -> Any:
-        """Pure-Python engine serve (also used by tests)."""
+    async def serve(self, host: str = "127.0.0.1", port: int = 8000,
+                    reuse_port: bool = False) -> Any:
+        """Pure-Python engine serve (also used by tests). With `reuse_port`
+        (POSIX), the listener binds with SO_REUSEPORT so several worker
+        processes can share one port."""
         from .websocket import Rooms
         self.rooms = Rooms()
         self._server = HTTPServer(self)
         await self._run_startup()
         self.scheduler.start()
-        server = await self._server.start(host, port)
-        self.logger.info("listening", host=host, port=port, engine="python")
+        server = await self._server.start(host, port, reuse_port=reuse_port)
+        self.logger.info("listening", host=host, port=port, engine="python",
+                         reuse_port=reuse_port)
         return server
 
     async def _run_startup(self) -> None:
@@ -397,29 +402,56 @@ class App:
     def run(self, host: str = "127.0.0.1", port: int = 8000,
             workers: int = 1) -> None:
         """Runs the app. Uses the Rust core when the wheel is installed;
-        otherwise the pure-Python engine. With workers > 1, each worker binds
-        the same port with SO_REUSEPORT and the kernel load-balances."""
-        if rust_core is not None:
-            self._run_rust(host, port)
-            return
+        otherwise the pure-Python engine.
+
+        With workers > 1, a supervisor forks one worker process per slot;
+        every worker binds the same port with SO_REUSEPORT (shared-nothing:
+        the kernel load-balances accepts, a worker crash kills only its
+        connections), restarts crashed workers, and drains them gracefully
+        on SIGTERM / deploys (stop accepting, finish in-flight, hand over).
+        """
         if workers > 1:
-            import multiprocessing
-            for _ in range(workers - 1):
-                process = multiprocessing.Process(target=self._run_python_sync,
-                                                  args=(host, port))
-                process.daemon = True
-                process.start()
-        self._run_python_sync(host, port)
+            from .workers import Supervisor
+            Supervisor(self, host, port, workers).run_forever()
+            return
+        self.run_single(host, port)
 
-    def _run_python_sync(self, host: str, port: int) -> None:
-        asyncio.run(self._serve_python(host, port))
+    def run_single(self, host: str = "127.0.0.1", port: int = 8000,
+                   engine: Optional[str] = None) -> None:
+        """One worker process body: binds SO_REUSEPORT, serves, and drains
+        in-flight connections on SIGTERM before exiting."""
+        engine = engine or ("rust" if rust_core is not None else "python")
+        if engine == "rust":
+            self._run_rust(host, port, reuse_port=True)
+            return
+        asyncio.run(self._serve_python_drainable(host, port))
 
-    async def _serve_python(self, host: str, port: int) -> None:
-        server = await self.serve(host, port)
-        async with server:
-            await server.serve_forever()
+    async def _serve_python_drainable(self, host: str, port: int) -> None:
+        await self.serve(host, port, reuse_port=True)
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
 
-    def _run_rust(self, host: str, port: int) -> None:
+        def on_term(signum: int, frame: Any) -> None:
+            loop.call_soon_threadsafe(stop.set)
+
+        signal.signal(signal.SIGTERM, on_term)
+        await stop.wait()
+        await self.drain()
+
+    async def drain(self, grace: float = 10.0) -> None:
+        """Stops accepting and waits (bounded by `grace`) for in-flight
+        connections to finish — the zero-downtime handover step."""
+        if self._server is None:  # pragma: no cover
+            return
+        self.logger.info("draining", grace=grace)
+        self._server.close()
+        deadline = time.monotonic() + grace
+        while self._server.in_flight > 0 and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        self.logger.info("drained", in_flight=self._server.in_flight)
+
+    def _run_rust(self, host: str = "127.0.0.1", port: int = 8000,
+                  reuse_port: bool = False) -> None:
         assert rust_core is not None
         core_server = rust_core.CoreServer()
         core_server.set_http_entry(self._rust_entry)
@@ -442,8 +474,9 @@ class App:
             # scheduled jobs run on the background thread's loop, since the
             # Rust engine owns the main loop
             self.scheduler.start_on(_bg_loop())
-        self.logger.info("listening", host=host, port=port, engine="rust")
-        core_server.serve(host, port)
+        self.logger.info("listening", host=host, port=port, engine="rust",
+                         reuse_port=reuse_port)
+        core_server.serve(host, port, reuse_port=reuse_port, drain_grace=10.0)
 
     def _run_startup_sync(self) -> None:
         try:

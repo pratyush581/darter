@@ -14,7 +14,7 @@ pub mod ws;
 
 pub use multipart::{parse_multipart, Part};
 pub use router::Router;
-pub use server::{serve, ServerConfig};
+pub use server::{bind_reuseport, serve, serve_with_shutdown, ServerConfig};
 pub use sse::SseEvent;
 pub use types::{Body, Request, Response};
 pub use ws::{WebSocket, WsError};
