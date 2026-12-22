@@ -418,6 +418,8 @@ impl CoreServer {
         self.ws_entry = Some(Arc::new(entry));
     }
 
+    #[pyo3(signature = (max_body=None, max_connections=None, idle_timeout=None,
+                        soft_limit=None, queue_ttl=None))]
     fn configure(
         &mut self,
         max_body: Option<usize>,
@@ -485,12 +487,10 @@ impl CoreServer {
         } else {
             None
         };
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| PyRuntimeError::new_err(format!("tokio runtime: {e}")))?;
         py.detach(move || -> PyResult<()> {
-            pyo3_async_runtimes::tokio::init(runtime);
+            let mut runtime_builder = tokio::runtime::Builder::new_multi_thread();
+            runtime_builder.enable_all();
+            pyo3_async_runtimes::tokio::init(runtime_builder);
             let router = Arc::new(build_router(routes, http_entry, ws_entry)?);
             let address = format!("{host}:{port}");
             pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
@@ -543,7 +543,7 @@ fn build_router(
                 Ok(response) => response,
                 Err(err) => {
                     err.print(Python::attach(|py| py));
-                    Response::new(500).json("{\"error\":\"Internal Server Error\"}".into())
+                    Response::new(500).json("{\"error\":\"Internal Server Error\"}")
                 }
             }
         })
@@ -623,6 +623,7 @@ async fn call_ws_entry(
 // ---------------------------------------------------------------------------
 
 #[pyfunction]
+#[pyo3(signature = (data, event=None, id=None, retry=None))]
 fn sse_format(data: &str, event: Option<&str>, id: Option<&str>, retry: Option<u64>) -> String {
     let mut sse = SseEvent::data(data);
     if let Some(name) = event {
