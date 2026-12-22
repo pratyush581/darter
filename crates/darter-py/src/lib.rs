@@ -166,7 +166,7 @@ impl PyBodyStream {
             };
             match chunk {
                 Some(Ok(bytes)) => {
-                    Ok(Python::with_gil(|py| PyBytes::new(py, &bytes).into_any().unbind()))
+                    Ok(Python::attach(|py| PyBytes::new(py, &bytes).into_any().unbind()))
                 }
                 Some(Err(err)) => Err(PyRuntimeError::new_err(err.to_string())),
                 None => Err(PyStopAsyncIteration::new_err("end of request body")),
@@ -197,7 +197,7 @@ impl PyBufferedBody {
             std::mem::take(&mut *guard)
         };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            Ok(Python::with_gil(|py| PyBytes::new(py, &chunk).into_any().unbind()))
+            Ok(Python::attach(|py| PyBytes::new(py, &chunk).into_any().unbind()))
         })
     }
 }
@@ -249,7 +249,7 @@ impl PyWebSocket {
         let ws = self.ws.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             ws.lock().await.send_text(&text).await.map_err(py_err)?;
-            Ok(Python::with_gil(|py| py.None()))
+            Ok(Python::attach(|py| py.None()))
         })
     }
 
@@ -261,7 +261,7 @@ impl PyWebSocket {
         let ws = self.ws.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             ws.lock().await.send_binary(&data).await.map_err(py_err)?;
-            Ok(Python::with_gil(|py| py.None()))
+            Ok(Python::attach(|py| py.None()))
         })
     }
 
@@ -270,7 +270,7 @@ impl PyWebSocket {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mut guard = ws.lock().await;
             let message = guard.recv().await.map_err(py_err)?;
-            Ok(Python::with_gil(|py| message_to_py(py, message)))
+            Ok(Python::attach(|py| message_to_py(py, message)))
         })
     }
 
@@ -278,7 +278,7 @@ impl PyWebSocket {
         let ws = self.ws.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             ws.lock().await.pause();
-            Ok(Python::with_gil(|py| py.None()))
+            Ok(Python::attach(|py| py.None()))
         })
     }
 
@@ -286,7 +286,7 @@ impl PyWebSocket {
         let ws = self.ws.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             ws.lock().await.unpause();
-            Ok(Python::with_gil(|py| py.None()))
+            Ok(Python::attach(|py| py.None()))
         })
     }
 
@@ -300,7 +300,7 @@ impl PyWebSocket {
         let ws = self.ws.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             ws.lock().await.close(code, &reason).await.map_err(py_err)?;
-            Ok(Python::with_gil(|py| py.None()))
+            Ok(Python::attach(|py| py.None()))
         })
     }
 }
@@ -349,7 +349,7 @@ impl ChunkSource for PyChunkSource {
         &mut self,
     ) -> Pin<Box<dyn Future<Output = Option<io::Result<Vec<u8>>>> + Send + '_>> {
         Box::pin(async move {
-            let fut = Python::with_gil(|py| -> PyResult<Option<_>> {
+            let fut = Python::attach(|py| -> PyResult<Option<_>> {
                 let coroutine = self.source.bind(py).call_method0("__anext__")?;
                 let future = pyo3_async_runtimes::tokio::into_future(coroutine)?;
                 Ok(Some(future))
@@ -359,7 +359,7 @@ impl ChunkSource for PyChunkSource {
             };
             match future.await {
                 Ok(chunk) => {
-                    let bytes = Python::with_gil(|py| -> PyResult<Vec<u8>> {
+                    let bytes = Python::attach(|py| -> PyResult<Vec<u8>> {
                         chunk.bind(py).extract::<Vec<u8>>()
                     });
                     match bytes {
@@ -382,8 +382,8 @@ impl ChunkSource for PyChunkSource {
 pub struct CoreServer {
     // (method, path, is_websocket, stream_body)
     routes: Vec<(String, String, bool, bool)>,
-    http_entry: Option<Py<PyAny>>,
-    ws_entry: Option<Py<PyAny>>,
+    http_entry: Option<Arc<Py<PyAny>>>,
+    ws_entry: Option<Arc<Py<PyAny>>>,
     config: ServerConfig,
 }
 
@@ -411,11 +411,11 @@ impl CoreServer {
     }
 
     fn set_http_entry(&mut self, entry: Py<PyAny>) {
-        self.http_entry = Some(entry);
+        self.http_entry = Some(Arc::new(entry));
     }
 
     fn set_ws_entry(&mut self, entry: Py<PyAny>) {
-        self.ws_entry = Some(entry);
+        self.ws_entry = Some(Arc::new(entry));
     }
 
     fn configure(
@@ -489,7 +489,7 @@ impl CoreServer {
             .enable_all()
             .build()
             .map_err(|e| PyRuntimeError::new_err(format!("tokio runtime: {e}")))?;
-        py.allow_threads(move || -> PyResult<()> {
+        py.detach(move || -> PyResult<()> {
             pyo3_async_runtimes::tokio::init(runtime);
             let router = Arc::new(build_router(routes, http_entry, ws_entry)?);
             let address = format!("{host}:{port}");
@@ -532,8 +532,8 @@ impl CoreServer {
 
 fn build_router(
     routes: Vec<(String, String, bool, bool)>,
-    http_entry: Py<PyAny>,
-    ws_entry: Option<Py<PyAny>>,
+    http_entry: Arc<Py<PyAny>>,
+    ws_entry: Option<Arc<Py<PyAny>>>,
 ) -> PyResult<Router> {
     let mut router = Router::new();
     let http_handler: BoxedHandler = Arc::new(move |request: Request| {
@@ -542,7 +542,7 @@ fn build_router(
             match call_http_entry(entry, request).await {
                 Ok(response) => response,
                 Err(err) => {
-                    err.print(Python::with_gil(|py| py));
+                    err.print(Python::attach(|py| py));
                     Response::new(500).json("{\"error\":\"Internal Server Error\"}".into())
                 }
             }
@@ -569,26 +569,28 @@ fn build_router(
     Ok(router)
 }
 
-async fn call_http_entry(entry: Py<PyAny>, request: Request) -> PyResult<Response> {
-    let future = Python::with_gil(|py| -> PyResult<_> {
+async fn call_http_entry(entry: Arc<Py<PyAny>>, request: Request) -> PyResult<Response> {
+    let future = Python::attach(|py| -> PyResult<_> {
         let py_request = Py::new(py, PyRequest { inner: request })?;
         let coroutine = entry.bind(py).call1((py_request,))?;
         pyo3_async_runtimes::tokio::into_future(coroutine)
     })?;
     let value = future.await?;
-    Python::with_gil(|py| -> PyResult<Response> {
+    Python::attach(|py| -> PyResult<Response> {
         let py_response: PyRef<PyResponse> = value.bind(py).extract()?;
-        Ok(py_response_to_core(&py_response))
+        Ok(py_response_to_core(py, &py_response))
     })
 }
 
-fn py_response_to_core(py_response: &PyRef<'_, PyResponse>) -> Response {
+fn py_response_to_core(py: Python<'_>, py_response: &PyRef<'_, PyResponse>) -> Response {
     let mut response = Response::new(py_response.status);
     for (name, value) in &py_response.headers {
         response.headers.push((name.clone(), value.clone()));
     }
     response.body = match &py_response.stream {
-        Some(source) => Body::Stream(Box::new(PyChunkSource { source: source.clone() })),
+        Some(source) => {
+            Body::Stream(Box::new(PyChunkSource { source: source.clone_ref(py) }))
+        }
         None => match &py_response.body {
             Some(bytes) => Body::Bytes(bytes.clone()),
             None => Body::Empty,
@@ -597,8 +599,12 @@ fn py_response_to_core(py_response: &PyRef<'_, PyResponse>) -> Response {
     response
 }
 
-async fn call_ws_entry(entry: Py<PyAny>, request: Request, socket: darter_core::router::OwnedWs) {
-    let future = Python::with_gil(|py| -> PyResult<_> {
+async fn call_ws_entry(
+    entry: Arc<Py<PyAny>>,
+    request: Request,
+    socket: darter_core::router::OwnedWs,
+) {
+    let future = Python::attach(|py| -> PyResult<_> {
         let py_request = Py::new(py, PyRequest { inner: request })?;
         let py_socket = Py::new(
             py,

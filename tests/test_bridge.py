@@ -91,10 +91,12 @@ async def test_upload_guard_rejects_partway_through(rust_serve):
     async def limited(request):
         guard = UploadGuard(parse_size("64KB"), None)
         seen = 0
-        async for chunk in request.body_stream():
-            guard.check_bytes(len(chunk))
-            seen += len(chunk)
-        seen_before_reject.append(seen)
+        try:
+            async for chunk in request.body_stream():
+                seen += len(chunk)
+                guard.check_bytes(len(chunk))
+        finally:
+            seen_before_reject.append(seen)
         return {"ok": True}
 
     port = rust_serve(app)
