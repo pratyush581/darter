@@ -318,12 +318,14 @@ fn message_to_py(py: Python<'_>, message: Message) -> Py<PyAny> {
             PyBytes::new(py, &data).into_any(),
         ])
         .expect("tuple")
+        .into_any()
         .unbind(),
         Message::Pong(data) => PyTuple::new(py, &[
             PyString::new(py, "pong").into_any(),
             PyBytes::new(py, &data).into_any(),
         ])
         .expect("tuple")
+        .into_any()
         .unbind(),
         Message::Close(code, reason) => PyTuple::new(py, &[
             PyString::new(py, "close").into_any(),
@@ -331,6 +333,7 @@ fn message_to_py(py: Python<'_>, message: Message) -> Py<PyAny> {
             PyString::new(py, &reason).into_any(),
         ])
         .expect("tuple")
+        .into_any()
         .unbind(),
     }
 }
@@ -545,7 +548,7 @@ fn build_router(
             match call_http_entry(entry, request).await {
                 Ok(response) => response,
                 Err(err) => {
-                    err.print(Python::attach(|py| py));
+                    Python::attach(|py| err.print(py));
                     Response::new(500).json("{\"error\":\"Internal Server Error\"}")
                 }
             }
