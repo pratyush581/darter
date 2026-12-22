@@ -72,7 +72,7 @@ def sse_response(
                 yield _format(item).encode()
         else:
             gen = source.__aiter__()
-            pending = asyncio.create_task(gen.__anext__())
+            pending = asyncio.ensure_future(gen.__anext__())
             try:
                 while True:
                     done, _ = await asyncio.wait((pending,), timeout=keepalive)
@@ -84,7 +84,7 @@ def sse_response(
                     except StopAsyncIteration:
                         break
                     yield _format(item).encode()
-                    pending = asyncio.create_task(gen.__anext__())
+                    pending = asyncio.ensure_future(gen.__anext__())
             finally:
                 if not pending.done():
                     pending.cancel()

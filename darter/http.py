@@ -283,11 +283,10 @@ class Response:
                                   Callable[[], AsyncIterator[Union[bytes, str]]]],
                status: int = 200, headers: Optional[dict[str, str]] = None,
                content_type: Optional[str] = None) -> "Response":
-        if callable(source):
-            source = source()
+        resolved = source() if callable(source) else source
         resp = cls(b"", status=status, headers=headers, content_type=content_type)
         resp.body = None
-        resp.stream = _encode_stream(source)
+        resp.stream = _encode_stream(resolved)
         return resp
 
     @classmethod

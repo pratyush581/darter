@@ -9,7 +9,7 @@ import asyncio
 import inspect
 import random
 import time
-from typing import Any, AsyncIterator, Callable, Optional
+from typing import Any, Callable, Optional
 
 from .errors import ServiceUnavailable
 
