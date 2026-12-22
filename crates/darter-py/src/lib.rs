@@ -7,7 +7,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PyStopAsyncIteration, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyModule, PyTuple};
 
@@ -72,6 +72,29 @@ impl PyRequest {
         Ok(PyBytes::new(py, &self.inner.body))
     }
 
+    #[getter]
+    fn has_body_stream(&self) -> bool {
+        self.inner.body_stream_rx.is_some()
+    }
+
+    /// The request body as a Python async iterator of `bytes` chunks. Reads
+    /// straight from the socket pump, so an upload guard can reject an
+    /// oversized upload partway through instead of after buffering.
+    fn body_stream(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match &self.inner.body_stream_rx {
+            Some(rx) => {
+                let stream = Py::new(py, PyBodyStream { rx: rx.clone() })?;
+                Ok(stream.into_any())
+            }
+            None => {
+                // buffered request: yield the whole body once
+                let buffered = self.inner.body.clone();
+                let stream = Py::new(py, PyBufferedBody { chunks: buffered })?;
+                Ok(stream.into_any())
+            }
+        }
+    }
+
     fn header(&self, name: &str) -> Option<String> {
         self.inner.header(name).map(|v| v.to_string())
     }
@@ -114,6 +137,60 @@ pub struct PyPart {
     pub content_type: Option<String>,
     #[pyo3(get)]
     pub data: Py<PyBytes>,
+}
+
+/// Async iterator over a streaming request body: `__anext__` awaits the
+/// socket pump through the shared bounded channel.
+#[pyclass]
+pub struct PyBodyStream {
+    rx: darter_core::types::SharedBodyRx,
+}
+
+#[pymethods]
+impl PyBodyStream {
+    fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let rx = self.rx.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let chunk = {
+                let mut guard = rx.lock().await;
+                guard.recv().await
+            };
+            match chunk {
+                Some(Ok(bytes)) => {
+                    Ok(Python::with_gil(|py| PyBytes::new(py, &bytes).into_any().unbind()))
+                }
+                Some(Err(err)) => Err(PyRuntimeError::new_err(err.to_string())),
+                None => Err(PyStopAsyncIteration::new_err("end of request body")),
+            }
+        })
+    }
+}
+
+/// Async iterator over a buffered request body (single chunk). Same
+/// protocol, so handlers never need to know which engine is running.
+#[pyclass]
+pub struct PyBufferedBody {
+    chunks: std::sync::Mutex<Vec<u8>>,
+}
+
+#[pymethods]
+impl PyBufferedBody {
+    fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let mut guard = self.chunks.lock().expect("body mutex");
+        if guard.is_empty() {
+            return Err(PyStopAsyncIteration::new_err("end of request body"));
+        }
+        let chunk = std::mem::take(&mut *guard);
+        Ok(Python::with_gil(|py| PyBytes::new(py, &chunk).into_any().unbind()))
+    }
 }
 
 /// The response Python hands back to Rust.
@@ -294,7 +371,8 @@ impl ChunkSource for PyChunkSource {
 
 #[pyclass]
 pub struct CoreServer {
-    routes: Vec<(String, String, bool)>, // (method, path, is_websocket)
+    // (method, path, is_websocket, stream_body)
+    routes: Vec<(String, String, bool, bool)>,
     http_entry: Option<Py<PyAny>>,
     ws_entry: Option<Py<PyAny>>,
     config: ServerConfig,
@@ -312,12 +390,15 @@ impl CoreServer {
         }
     }
 
-    fn add_route(&mut self, method: &str, path: &str) {
-        self.routes.push((method.to_string(), path.to_string(), false));
+    #[pyo3(signature = (method, path, stream_body=false))]
+    fn add_route(&mut self, method: &str, path: &str, stream_body: bool) {
+        self.routes
+            .push((method.to_string(), path.to_string(), false, stream_body));
     }
 
     fn add_ws_route(&mut self, path: &str) {
-        self.routes.push(("GET".to_string(), path.to_string(), true));
+        self.routes
+            .push(("GET".to_string(), path.to_string(), true, false));
     }
 
     fn set_http_entry(&mut self, entry: Py<PyAny>) {
@@ -384,7 +465,7 @@ impl CoreServer {
 // ---------------------------------------------------------------------------
 
 fn build_router(
-    routes: Vec<(String, String, bool)>,
+    routes: Vec<(String, String, bool, bool)>,
     http_entry: Py<PyAny>,
     ws_entry: Option<Py<PyAny>>,
 ) -> PyResult<Router> {
@@ -401,7 +482,7 @@ fn build_router(
             }
         })
     });
-    for (method, path, is_ws) in routes {
+    for (method, path, is_ws, stream_body) in routes {
         if is_ws {
             let ws_entry = ws_entry
                 .clone()
@@ -413,6 +494,8 @@ fn build_router(
                 })
             });
             router.add_ws_raw(&path, handler);
+        } else if stream_body {
+            router.add_streaming_raw(&method, &path, http_handler.clone(), None);
         } else {
             router.add_raw(&method, &path, http_handler.clone());
         }
@@ -509,6 +592,8 @@ fn darter_core_module(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult
     module.add_class::<PyRequest>()?;
     module.add_class::<PyResponse>()?;
     module.add_class::<PyWebSocket>()?;
+    module.add_class::<PyBodyStream>()?;
+    module.add_class::<PyBufferedBody>()?;
     module.add_function(wrap_pyfunction!(sse_format, module)?)?;
     module.add_function(wrap_pyfunction!(websocket_accept_key, module)?)?;
     module.add_function(wrap_pyfunction!(parse_query, module)?)?;

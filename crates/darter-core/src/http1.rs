@@ -76,7 +76,7 @@ fn parse_version(text: &str) -> io::Result<(u8, u8)> {
 
 /// Reads one CRLF-terminated line (returns the line WITHOUT the terminator).
 /// `Ok(None)` means the peer closed cleanly before sending anything.
-async fn read_crlf_line<R: AsyncRead + Unpin>(
+pub async fn read_crlf_line<R: AsyncRead + Unpin>(
     reader: &mut R,
     max: usize,
 ) -> io::Result<Option<Vec<u8>>> {

@@ -23,6 +23,7 @@ fn request(method: &str, path: &str, body: &[u8]) -> Request {
         headers: Vec::new(),
         params: Vec::new(),
         body: body.to_vec(),
+        body_stream_rx: None,
         version: (1, 1),
     }
 }
@@ -186,6 +187,102 @@ async fn server_end_to_end() -> Result<()> {
     assert_eq!(&resp[..2], &[0x81, 0x05]);
     assert_eq!(&resp[2..2 + 5], b"echo:");
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn streaming_request_body_pumps_chunks() -> Result<()> {
+    use darter_core::types::Request as Req;
+
+    let mut router = Router::new();
+    // native streaming handler: consume the channel directly
+    let handler: darter_core::router::BoxedHandler = Arc::new(|req: Req| {
+        Box::pin(async move {
+            let mut chunks = 0usize;
+            let mut total = 0usize;
+            if let Some(rx) = &req.body_stream_rx {
+                let mut guard = rx.lock().await;
+                while let Some(item) = guard.recv().await {
+                    match item {
+                        Ok(chunk) => {
+                            chunks += 1;
+                            total += chunk.len();
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            Response::new(200).text(format!("{chunks}/{total}"))
+        })
+    });
+    router.add_streaming_raw("POST", "/upload-count", handler, None);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    tokio::spawn(serve(listener, Arc::new(router), ServerConfig::default()));
+
+    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    let body = vec![0xABu8; 300_000];
+    let head = format!(
+        "POST /upload-count HTTP/1.1\r\nhost: x\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    sock.write_all(head.as_bytes()).await?;
+    sock.write_all(&body).await?;
+    let mut buf = Vec::new();
+    sock.read_to_end(&mut buf).await?;
+    let text = String::from_utf8_lossy(&buf);
+    // 300_000 bytes arrive as ~5 bounded chunks, not one buffer
+    assert!(text.contains("5/300000"), "{text}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn streaming_request_body_enforces_cap() -> Result<()> {
+    use darter_core::types::Request as Req;
+
+    let mut router = Router::new();
+    let handler: darter_core::router::BoxedHandler = Arc::new(|req: Req| {
+        Box::pin(async move {
+            let mut total = 0usize;
+            let mut err = String::new();
+            if let Some(rx) = &req.body_stream_rx {
+                let mut guard = rx.lock().await;
+                while let Some(item) = guard.recv().await {
+                    match item {
+                        Ok(chunk) => total += chunk.len(),
+                        Err(e) => {
+                            err = e.to_string();
+                            break;
+                        }
+                    }
+                }
+            }
+            Response::new(200).text(format!("{total}:{err}"))
+        })
+    });
+    // cap far below the body the client sends
+    router.add_streaming_raw("POST", "/capped", handler, Some(64 * 1024));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    tokio::spawn(serve(listener, Arc::new(router), ServerConfig::default()));
+
+    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    let body = vec![0u8; 200_000];
+    let head = format!(
+        "POST /capped HTTP/1.1\r\nhost: x\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    sock.write_all(head.as_bytes()).await?;
+    // the server stops reading mid-body and closes; ignore write errors
+    let _ = sock.write_all(&body).await;
+    let mut buf = Vec::new();
+    let _ = sock.read_to_end(&mut buf).await;
+    let text = String::from_utf8_lossy(&buf);
+    // rejected partway: the pump read two 64KB chunks (131072 > cap) before
+    // the error arrived — not after buffering the whole body
+    assert!(text.contains("131072:payload too large"), "{text}");
     Ok(())
 }
 

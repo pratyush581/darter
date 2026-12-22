@@ -9,7 +9,7 @@ import asyncio
 import inspect
 import time
 import uuid
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Optional, Sequence
 
 from .config import apply_env_overrides, load_config, validate
 from .di import Depends, Providers, param_is_injected
@@ -54,7 +54,7 @@ class App:
         self._middleware: list[Callable[..., Any]] = []
         self._startup: list[Callable[..., Any]] = []
         self._background: list[asyncio.Task[Any]] = []
-        self.rooms = None  # bound to the engine at serve time
+        self.rooms: Any = None  # bound to the engine at serve time
         self._server: Any = None
 
         self.config: Any = None
@@ -120,7 +120,7 @@ class App:
         self._middleware.append(handler)
         return handler
 
-    def error(self, exc_type: type) -> Callable[..., Any]:
+    def error(self, exc_type: type[Exception]) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         def decorator(handler: Callable[..., Any]) -> Callable[..., Any]:
             self.error_handlers.register(exc_type, handler)
             return handler
@@ -154,7 +154,6 @@ class App:
             return task
         # Rust engine: no Python asyncio loop is running; use the
         # background loop thread.
-        import concurrent.futures
         return asyncio.run_coroutine_threadsafe(self._guard(coro), _bg_loop())
 
     async def _guard(self, coro: Any) -> None:
@@ -174,7 +173,7 @@ class App:
             return await self._dispatch_ws(request, route, reader, writer)
         return await self._dispatch_http(request, route)
 
-    def translate_error(self, exc: BaseException) -> Response:
+    def translate_error(self, exc: Exception) -> Response:
         """Sync error mapping (used directly by the HTTP server for 404/405)."""
         handler = self.error_handlers.handler_for(exc)
         if handler is not None:
@@ -186,7 +185,7 @@ class App:
             return default_error_handler(exc)
         raise exc
 
-    async def _error_to_response(self, exc: BaseException) -> Response:
+    async def _error_to_response(self, exc: Exception) -> Response:
         handler = self.error_handlers.handler_for(exc)
         if handler is not None:
             result = handler(exc)
@@ -223,33 +222,49 @@ class App:
         return response
 
     def _check_upload(self, request: Request, route: Route) -> None:
-        if request._body_reader is not None:
-            return  # the streaming handler owns parsing and enforcement
-        if route.max_size is not None and len(request.body) > route.max_size:
+        streaming = request._body_reader is not None
+        if not streaming and route.max_size is not None and len(request.body) > route.max_size:
             raise PayloadTooLarge(f"upload exceeds {route.max_size} bytes")
-        if not route.allowed_types:
+        if route.max_size is None and not route.allowed_types:
             return
 
-        content_type = request.content_type or ""
-        if not content_type.lower().startswith("multipart/form-data"):
-            raise UnsupportedMediaType("expected multipart/form-data")
-        from email.message import Message
-        from .files import MultipartParser, UploadGuard
+        parser = None
+        if route.allowed_types:
+            content_type = request.content_type or ""
+            if not content_type.lower().startswith("multipart/form-data"):
+                raise UnsupportedMediaType("expected multipart/form-data")
+            from email.message import Message
+            from .files import MultipartParser, UploadGuard
 
-        header = Message()
-        header["content-type"] = content_type
-        boundary = header.get_param("boundary")
-        if not boundary:
-            raise BadRequest("missing multipart boundary")
-        guard = UploadGuard(None, route.allowed_types)
+            header = Message()
+            header["content-type"] = content_type
+            boundary = header.get_param("boundary")
+            if not boundary:
+                raise BadRequest("missing multipart boundary")
+            guard = UploadGuard(None, route.allowed_types)
 
-        def check_part(name: str, filename: Optional[str], part_type: Optional[str]) -> None:
-            if filename is not None:
-                guard.check_part_start(name, filename, part_type)
+            def check_part(name: str, filename: Optional[str], part_type: Optional[str]) -> None:
+                if filename is not None:
+                    guard.check_part_start(name, filename, part_type)
 
-        parser = MultipartParser(str(boundary), check_part, lambda _data: None, lambda: None)
-        parser.feed(request.body)
-        parser.finish()
+            parser = MultipartParser(str(boundary), check_part, lambda _data: None, lambda: None)
+
+        if streaming:
+            total = 0
+
+            def validate_chunk(chunk: bytes) -> None:
+                nonlocal total
+                total += len(chunk)
+                if route.max_size is not None and total > route.max_size:
+                    raise PayloadTooLarge(f"upload exceeds {route.max_size} bytes")
+                if parser is not None:
+                    parser.feed(chunk)
+
+            request.state["_upload_check"] = validate_chunk
+            request.state["_upload_finish"] = parser.finish if parser is not None else None
+        elif parser is not None:
+            parser.feed(request.body)
+            parser.finish()
 
     async def _build_kwargs(self, request: Request, route: Route) -> dict[str, Any]:
         signature = inspect.signature(route.handler)
@@ -408,7 +423,8 @@ class App:
             if route.websocket:
                 core_server.add_ws_route(route.path)
             else:
-                core_server.add_route(route.method, route.path)
+                core_server.add_route(route.method, route.path,
+                                      stream_body=bool(getattr(route, "stream_body", False)))
         self._run_startup_sync()
         core_server.configure(max_body=self.max_body, idle_timeout=65.0)
         if self.scheduler._jobs:
@@ -433,10 +449,15 @@ class App:
             py_request.method, _target(py_request), "HTTP/1.1",
             _headers_from(py_request),
         )
-        request.body = bytes(py_request.body)
         request.query = dict(py_request.query)
         request.path_params = dict(py_request.params)
         request.app = self
+        if py_request.has_body_stream:
+            # streaming route on the Rust core: the body arrives chunk by
+            # chunk from the socket pump; nothing was buffered
+            request._body_reader = py_request.body_stream()
+        else:
+            request.body = bytes(py_request.body)
         route, params, allowed = self.router.resolve(request.method, request.path)
         if route is None:
             if request.method == "OPTIONS" and allowed:
@@ -453,7 +474,6 @@ class App:
             py_request.method, _target(py_request), "HTTP/1.1",
             _headers_from(py_request),
         )
-        request.body = bytes(py_request.body)
         request.query = dict(py_request.query)
         request.path_params = dict(py_request.params)
         request.app = self
@@ -539,7 +559,7 @@ class WsFacade:
         import json
         await self.send(json.dumps(value))
 
-    async def receive(self) -> tuple[str, Any]:
+    async def receive(self) -> tuple[Any, ...]:
         message = await self._impl.receive()
         if self._rust:
             return _rust_message(message)
@@ -578,7 +598,7 @@ class WsFacade:
 _RUST_ROOMS: dict[str, set[WsFacade]] = {}
 
 
-def _rust_message(raw: Any) -> tuple[str, Any]:
+def _rust_message(raw: Any) -> tuple[Any, ...]:
     if isinstance(raw, str):
         return ("text", raw)
     if isinstance(raw, (bytes, bytearray)):
@@ -636,7 +656,7 @@ def _make_chain(request: Request, handler: Callable[..., Any],
     async def terminal() -> Any:
         return await handler(**kwargs)
 
-    chain = terminal
+    chain: Callable[[], Any] = terminal
     for mw in reversed(middleware):
         next_call = chain
 

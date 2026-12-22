@@ -13,7 +13,7 @@ import json
 import time
 import urllib.parse
 from email.utils import formatdate
-from typing import Any, AsyncIterator, Iterable, Optional, Union
+from typing import Any, AsyncIterator, Iterable, Iterator, Optional, Union
 
 __all__ = ["Headers", "Request", "Response", "HTTPServer"]
 
@@ -63,7 +63,7 @@ class Headers:
             for value in values:
                 yield key, value
 
-    def __iter__(self) -> Iterable[str]:
+    def __iter__(self) -> Iterator[str]:
         return iter(self._d.keys())
 
     def __len__(self) -> int:
@@ -131,13 +131,28 @@ class Request:
         return self.headers.get("last-event-id")
 
     async def body_stream(self) -> AsyncIterator[bytes]:
-        """Yield the request body in chunks (works buffered or streaming)."""
+        """Yield the request body in chunks (buffered, native reader, or a
+        bridge-provided async iterator). A bridge-side size overflow raises
+        PayloadTooLarge here so handlers' upload guards and the framework
+        agree on the error."""
         if self._body_reader is not None:
-            while True:
-                chunk = await self._body_reader.read()
-                if not chunk:
-                    return
-                yield chunk
+            reader = self._body_reader
+            if hasattr(reader, "__aiter__"):
+                try:
+                    async for chunk in reader:
+                        if chunk:
+                            yield chunk
+                except RuntimeError as exc:
+                    if "payload too large" in str(exc).lower():
+                        from .errors import PayloadTooLarge
+                        raise PayloadTooLarge(str(exc)) from exc
+                    raise
+            else:
+                while True:
+                    chunk = await self._body_reader.read()
+                    if not chunk:
+                        return
+                    yield chunk
         else:
             if self.body:
                 yield self.body

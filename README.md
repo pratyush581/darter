@@ -36,7 +36,7 @@ API, everything still runs.
 | DI | type-hint driven; `app.provide(Type, factory, scope="app"|"request"|"transient")`, lazy providers (`DI(T, lazy=True)`), test overrides `app.override(Type, fn)` |
 | Config | `App(config="settings.yaml")` — YAML/TOML/JSON, `DARTER_DB__URL`-style env overrides, typed access (`cfg.db.url`) |
 | Runtime | structured JSON logging per request, `app.spawn(...)` fire-and-forget, `@app.schedule(seconds)` jobs, `retry()` with backoff+jitter, `CircuitBreaker`, pooled `Upstream` client with streaming passthrough, `run_blocking()` off the loop |
-| Scale | one tokio task per connection (no thread-per-connection), per-connection buffers are tiny, tiered load shedding (503 new conns → degraded → minimal), SO_REUSEPORT workers, streamed passthrough end to end |
+| Scale | event-driven connection handling and basic connection shedding; multi-worker SO_REUSEPORT, durable session storage, and upstream pool limits are not implemented yet |
 
 ## Websocket resume, end to end
 
@@ -50,7 +50,7 @@ server replays everything after it. See `examples/chat.py`.
 pip install -e '.[dev]'
 pytest -q                 # python engine test suite
 cargo test --workspace    # rust core test suite
-maturin build -m crates/darter-py/Cargo.toml   # build darter._core
+maturin build                                # build the mixed Python/Rust wheel
 python examples/chat.py   # the agentic chat example
 ```
 
@@ -70,12 +70,17 @@ tests/                pytest suite (real sockets)
 
 ## Honest state of v0.1
 
-- Rust core: HTTP/1.1 server (buffered bodies, chunked streaming responses),
-  router, websocket framing + flow control, SSE formatting, multipart
-  parsing — all tested. PyO3 bridge is wired end to end; request-body
-  streaming over the bridge and io_uring are next.
-- Python engine: fully featured (it is the reference implementation and the
-  fallback).
-- The 500K–1M connection numbers need real hardware benches; the
-  architecture (event-driven, shared-nothing workers, shedding) is in place
-  for them.
+- Rust core: HTTP/1.1 server with chunked response streaming, routing,
+  websocket framing, SSE formatting and multipart parsing. Streaming request
+  bodies are implemented: routes registered with `stream_body=True` get the
+  body pumped off the socket through a bounded channel (Content-Length or
+  chunked, capped), so upload guards reject oversized uploads mid-flight
+  instead of after buffering — exercised against the real engine by
+  `crates/darter-core/tests` and, through the PyO3 bridge, by
+  `tests/test_bridge.py` in CI (`maturin develop` + pytest). TLS/HTTP2 and
+  cross-worker session durability are not implemented.
+- Python engine: the reference implementation, with streaming request parsing
+  available only when a route opts into `stream_body=True`.
+- No 50x comparison or 500K–1M connection benchmark has been run. The current
+  code does not implement SO_REUSEPORT worker binding or prove the per-connection
+  memory target; those claims need implementation and measured benchmarks.

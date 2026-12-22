@@ -24,19 +24,23 @@ class Response:
 
 
 class TestClient:
-    def __init__(self, app: "darter.App") -> None:
+    def __init__(self, app: "darter.App", *, port: Optional[int] = None,
+                 start_server: bool = True) -> None:
         self.app = app
-        self.port: Optional[int] = None
+        self.port = port
+        self.start_server = start_server
         self._server: Any = None
 
     async def __aenter__(self) -> "TestClient":
-        self._server = await self.app.serve("127.0.0.1", 0)
-        self.port = self._server.sockets[0].getsockname()[1]
+        if self.start_server:
+            self._server = await self.app.serve("127.0.0.1", 0)
+            self.port = self._server.sockets[0].getsockname()[1]
         return self
 
     async def __aexit__(self, *exc: Any) -> None:
-        self._server.close()
-        await self._server.wait_closed()
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
 
     async def request(
         self,
@@ -60,9 +64,21 @@ class TestClient:
         for key, value in headers.items():
             lines.append(f"{key}: {value}")
         payload = ("\r\n".join(lines) + "\r\n\r\n").encode() + body
-        writer.write(payload)
-        await writer.drain()
+        # Write in the background: a streaming server may reject an oversized
+        # upload and close mid-write; the response still needs reading.
+        async def send() -> None:
+            try:
+                writer.write(payload)
+                await writer.drain()
+            except (ConnectionError, BrokenPipeError, RuntimeError):
+                pass
+
+        send_task = asyncio.create_task(send())
         raw = await reader.read(-1)
+        try:
+            await asyncio.wait_for(send_task, timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
         writer.close()
         return _parse_response(raw)
 

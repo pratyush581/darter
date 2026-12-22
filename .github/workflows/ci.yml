@@ -26,14 +26,36 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
       - name: Install maturin
         run: pip install maturin
-      - name: Build (maturin develop path)
-        run: maturin build --out dist -m crates/darter-py/Cargo.toml
+      - name: Build mixed Python/Rust wheel
+        run: maturin build --out dist
       - uses: actions/upload-artifact@v4
         with:
           name: wheel
           path: dist/*.whl
+
+  bridge:
+    name: Rust bridge (maturin develop + pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Create venv and install dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install -e '.[yaml,dev]' maturin
+      - name: Build the extension into the venv
+        run: .venv/bin/maturin develop --release -m crates/darter-py/Cargo.toml
+      - name: Bridge present
+        run: .venv/bin/python -c "import darter._core as core; print('bridge ok', core.CoreServer)"
+      - name: Pytest with the bridge active (Rust engine drives Python handlers)
+        run: .venv/bin/pytest -q
 
   python:
     name: Python (pytest + ruff + mypy)
@@ -46,6 +68,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - uses: dtolnay/rust-toolchain@stable
       - run: pip install -e '.[yaml,dev]'
       - run: pytest -q
       - run: ruff check darter tests

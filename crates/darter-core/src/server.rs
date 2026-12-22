@@ -141,6 +141,19 @@ async fn handle_connection(
                 }
                 return Ok(());
             }
+            Resolution::MatchStream(handler, params, route_cap) => {
+                // Streaming route: the body is pumped from the socket chunk
+                // by chunk into a bounded channel while the handler runs, so
+                // a guard can reject an oversized upload mid-flight instead
+                // of after the whole body was buffered. The connection is
+                // not reused afterwards.
+                let cap = route_cap.unwrap_or(0).max(config.max_body);
+                return handle_streaming_request(
+                    head, reader, writer, handler, params, decoded_path, raw_query,
+                    query, cap,
+                )
+                .await;
+            }
             Resolution::Match(handler, params) => {
                 if head
                     .headers
@@ -162,6 +175,7 @@ async fn handle_connection(
                     Ok(Ok(body)) => body,
                 };
                 let request = build_request(head, decoded_path, raw_query, query, body, params);
+                let mut response = handler(request).await;
                 let close_after = matches!(&response.body, crate::types::Body::Stream(_))
                     && !head_only
                     && !matches!(response.status, 100..=199 | 204 | 304);
@@ -190,7 +204,144 @@ fn build_request(
         headers: head.headers,
         params,
         body,
+        body_stream_rx: None,
         version: head.version,
+    }
+}
+
+/// Streaming request path: spawns a pump that reads the body off the socket
+/// into a bounded channel (Content-Length or chunked framing, capped), hands
+/// the channel to the handler, writes the response, and closes — the
+/// connection is not reused.
+#[allow(clippy::too_many_arguments)]
+async fn handle_streaming_request(
+    head: http1::Head,
+    mut reader: tokio::net::tcp::OwnedReadHalf,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    handler: crate::router::BoxedHandler,
+    params: Vec<(String, String)>,
+    decoded_path: String,
+    raw_query: String,
+    query: HashMap<String, String>,
+    cap: usize,
+) -> io::Result<()> {
+    if head
+        .headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("expect") && v.eq_ignore_ascii_case("100-continue"))
+    {
+        writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel::<crate::types::BodyChunk>(8);
+    let chunked = head
+        .headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked"));
+    let content_length: Option<usize> = head
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.trim().parse().ok());
+    let pump = tokio::spawn(pump_request_body(reader, chunked, content_length, cap, tx));
+
+    let request = Request {
+        method: head.method,
+        path: decoded_path,
+        raw_query,
+        query,
+        headers: head.headers,
+        params,
+        body: Vec::new(),
+        body_stream_rx: Some(std::sync::Arc::new(tokio::sync::Mutex::new(rx))),
+        version: head.version,
+    };
+    let mut response = handler(request).await;
+    let _ = pump.abort(); // handler done (or gave up early): stop reading
+    http1::write_response(writer, &mut response, false, false).await
+}
+
+/// Reads the request body from the socket and sends chunks into `tx`.
+/// Enforces `cap` (total bytes) — on overflow it sends an Err("payload too
+/// large") chunk and stops; the connection is closed right after the
+/// response, so leftover bytes need no draining.
+async fn pump_request_body(
+    mut reader: tokio::net::tcp::OwnedReadHalf,
+    chunked: bool,
+    content_length: Option<usize>,
+    cap: usize,
+    tx: tokio::sync::mpsc::Sender<crate::types::BodyChunk>,
+) {
+    let _ = pump_inner(&mut reader, chunked, content_length, cap, &tx).await;
+}
+
+async fn pump_inner(
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
+    chunked: bool,
+    content_length: Option<usize>,
+    cap: usize,
+    tx: &tokio::sync::mpsc::Sender<crate::types::BodyChunk>,
+) -> io::Result<()> {
+    let too_large = || {
+        io::Error::new(io::ErrorKind::InvalidData, "payload too large")
+    };
+    let mut total = 0usize;
+    if !chunked {
+        let remaining = content_length.unwrap_or(0);
+        let mut left = remaining;
+        while left > 0 {
+            let want = left.min(64 * 1024);
+            let mut chunk = vec![0u8; want];
+            reader.read_exact(&mut chunk).await?;
+            left -= want;
+            total += want;
+            if total > cap {
+                let _ = tx.send(Err(too_large())).await;
+                return Ok(());
+            }
+            if tx.send(Ok(chunk)).await.is_err() {
+                return Ok(()); // consumer went away
+            }
+        }
+        return Ok(());
+    }
+    // chunked framing
+    loop {
+        let line = http1::read_crlf_line(reader, 1024).await?;
+        let Some(line) = line else { return Ok(()) };
+        let text = String::from_utf8_lossy(&line);
+        let size = usize::from_str_radix(text.split(';').next().unwrap_or("").trim(), 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
+        if size == 0 {
+            // trailers until the empty line
+            loop {
+                match http1::read_crlf_line(reader, 1024).await? {
+                    None => break,
+                    Some(t) if t.is_empty() || t == b"\r" => break,
+                    Some(_) => continue,
+                }
+            }
+            return Ok(());
+        }
+        let mut left = size;
+        while left > 0 {
+            let want = left.min(64 * 1024);
+            let mut piece = vec![0u8; want];
+            reader.read_exact(&mut piece).await?;
+            left -= want;
+            total += want;
+            if total > cap {
+                let _ = tx.send(Err(too_large())).await;
+                return Ok(());
+            }
+            if tx.send(Ok(piece)).await.is_err() {
+                return Ok(());
+            }
+        }
+        let mut terminator = [0u8; 2];
+        reader.read_exact(&mut terminator).await?;
+        if &terminator != b"\r\n" {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad chunk terminator"));
+        }
     }
 }
 

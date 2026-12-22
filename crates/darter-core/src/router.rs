@@ -26,11 +26,19 @@ pub struct Route {
     pub segments: Vec<Seg>,
     pub handler: Option<BoxedHandler>,
     pub ws_handler: Option<BoxedWsHandler>,
+    /// Streaming route: the request body is not buffered; the handler
+    /// consumes `Request::body_stream_rx` chunk by chunk.
+    pub stream_body: bool,
+    /// Optional body cap for streaming routes (safety net; the handler's
+    /// upload guard usually enforces its own smaller limit first).
+    pub max_size: Option<usize>,
 }
 
 pub enum Resolution {
     /// (handler, captured params)
     Match(BoxedHandler, Vec<(String, String)>),
+    /// streaming route: (handler, params, max body cap or None)
+    MatchStream(BoxedHandler, Vec<(String, String)>, Option<usize>),
     /// websocket route matched and the request is an upgrade
     MatchWs(BoxedWsHandler, Vec<(String, String)>),
     NotFound,
@@ -41,6 +49,9 @@ impl std::fmt::Debug for Resolution {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Resolution::Match(_, params) => f.debug_tuple("Match").field(params).finish(),
+            Resolution::MatchStream(_, params, cap) => {
+                f.debug_tuple("MatchStream").field(params).field(cap).finish()
+            }
             Resolution::MatchWs(_, params) => f.debug_tuple("MatchWs").field(params).finish(),
             Resolution::NotFound => f.write_str("NotFound"),
             Resolution::MethodNotAllowed(methods) => {
@@ -70,6 +81,31 @@ impl Router {
             segments: compile_path(path),
             handler: Some(Arc::new(move |req| Box::pin(handler(req)))),
             ws_handler: None,
+            stream_body: false,
+            max_size: None,
+        });
+    }
+
+    /// Streaming route: the handler consumes `Request::body_stream_rx`
+    /// (or `request.body_stream()` through the PyO3 bridge) chunk by chunk
+    /// while the socket is still being read.
+    pub fn add_streaming<F, Fut>(
+        &mut self,
+        method: &str,
+        path: &str,
+        handler: F,
+        max_size: Option<usize>,
+    ) where
+        F: Fn(Request) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Response> + Send + 'static,
+    {
+        self.routes.push(Route {
+            method: method.to_ascii_uppercase(),
+            segments: compile_path(path),
+            handler: Some(Arc::new(move |req| Box::pin(handler(req)))),
+            ws_handler: None,
+            stream_body: true,
+            max_size,
         });
     }
 
@@ -83,6 +119,8 @@ impl Router {
             segments: compile_path(path),
             handler: None,
             ws_handler: Some(Arc::new(move |req, ws| Box::pin(handler(req, ws)))),
+            stream_body: false,
+            max_size: None,
         });
     }
 
@@ -92,6 +130,25 @@ impl Router {
             segments: compile_path(path),
             handler: Some(handler),
             ws_handler: None,
+            stream_body: false,
+            max_size: None,
+        });
+    }
+
+    pub fn add_streaming_raw(
+        &mut self,
+        method: &str,
+        path: &str,
+        handler: BoxedHandler,
+        max_size: Option<usize>,
+    ) {
+        self.routes.push(Route {
+            method: method.to_ascii_uppercase(),
+            segments: compile_path(path),
+            handler: Some(handler),
+            ws_handler: None,
+            stream_body: true,
+            max_size,
         });
     }
 
@@ -101,6 +158,8 @@ impl Router {
             segments: compile_path(path),
             handler: None,
             ws_handler: Some(handler),
+            stream_body: false,
+            max_size: None,
         });
     }
 
@@ -127,7 +186,19 @@ impl Router {
                     }
                 }
                 if let Some(handler) = &route.handler {
-                    return Resolution::Match(handler.clone(), params);
+                    if wanted == "HEAD" {
+                        // HEAD falls through to the buffered GET path below
+                        // (streaming a body to HEAD makes no sense)
+                        head_fallback = Some((index, params));
+                    } else if route.stream_body {
+                        return Resolution::MatchStream(
+                            handler.clone(),
+                            params,
+                            route.max_size,
+                        );
+                    } else {
+                        return Resolution::Match(handler.clone(), params);
+                    }
                 }
             }
             if wanted == "HEAD" && route.method == "GET" && head_fallback.is_none() {

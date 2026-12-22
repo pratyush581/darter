@@ -4,8 +4,19 @@ use std::collections::HashMap;
 
 pub type HeaderList = Vec<(String, String)>;
 
-/// A parsed request. The body is fully buffered (capped by
-/// `ServerConfig::max_body`); streaming request bodies are the next step.
+/// One streamed request-body chunk (or an error, e.g. body too large).
+pub type BodyChunk = std::io::Result<Vec<u8>>;
+
+/// Shared receiver end of a streaming request body. Rust reads the socket
+/// and pumps chunks into the channel; the consumer (the PyO3 bridge or a
+/// native handler) pulls them out at its own pace — backpressure is real,
+/// the channel is bounded.
+pub type SharedBodyRx =
+    std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<BodyChunk>>>;
+
+/// A parsed request. `body` holds the buffered body; for routes registered
+/// as streaming (`Router::add_streaming`), `body_stream_rx` carries the
+/// live chunk stream instead and `body` is empty.
 #[derive(Debug, Clone)]
 pub struct Request {
     pub method: String,
@@ -15,6 +26,7 @@ pub struct Request {
     pub headers: HeaderList,
     pub params: Vec<(String, String)>,
     pub body: Vec<u8>,
+    pub body_stream_rx: Option<SharedBodyRx>,
     pub version: (u8, u8),
 }
 
