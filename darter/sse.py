@@ -1,4 +1,8 @@
-"""SSE helpers (pure Python side).
+"""SSE helpers.
+
+Formatting runs in the Rust core when the wheel is installed
+(``darter._core.sse_format``); the pure-Python formatter below is the
+fallback and the parity reference.
 
 A handler returns `sse_response(request, source)` where source yields
 SSEEvent (or plain data / dicts); the framework formats the wire protocol.
@@ -9,14 +13,19 @@ exactly where the client left off.
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
 
+from ._json import dumps as _json_dumps
 from .http import Request, Response
 
 __all__ = ["SSEEvent", "sse_response"]
+
+try:  # Rust-core SSE formatting, when the wheel is installed
+    from ._core import sse_format as _rust_sse_format  # type: ignore[attr-defined,import-not-found]
+except ImportError:  # pragma: no cover
+    _rust_sse_format = None  # type: ignore[assignment]
 
 
 @dataclass
@@ -27,6 +36,13 @@ class SSEEvent:
     retry: int | None = None
 
     def format(self) -> str:
+        if _rust_sse_format is not None:
+            data = self.data
+            if not isinstance(data, str):
+                data = _json_dumps(data).decode()
+            return _rust_sse_format(
+                data, self.event,
+                None if self.id is None else str(self.id), self.retry)
         out = ""
         if self.retry is not None:
             out += f"retry: {self.retry}\n"
@@ -36,7 +52,7 @@ class SSEEvent:
             out += f"id: {self.id}\n"
         data = self.data
         if not isinstance(data, str):
-            data = json.dumps(data)
+            data = _json_dumps(data).decode()
         for line in data.split("\n"):
             out += f"data: {line}\n"
         return out + "\n"
@@ -48,7 +64,7 @@ def _format(item: Any) -> str:
     if isinstance(item, str):
         return SSEEvent(data=item).format()
     if isinstance(item, dict):
-        return SSEEvent(data=json.dumps(item)).format()
+        return SSEEvent(data=_json_dumps(item).decode()).format()
     raise TypeError(f"cannot render {type(item).__name__} as an SSE event")
 
 

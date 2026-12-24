@@ -133,8 +133,8 @@ async def test_sse_handler_params_built_from_user_handler() -> None:
         response = await client.request(
             "GET", "/events?n=7", headers={"last-event-id": "5"})
         assert response.status == 200
-        assert '"n": 7' in response.body.decode()
-        assert '"last": "5"' in response.body.decode()
+        assert '"n":7' in response.body.decode()
+        assert '"last":"5"' in response.body.decode()
 
 
 @pytest.mark.asyncio
@@ -255,10 +255,10 @@ async def test_upstream_request_and_stream_small_body() -> None:
                 break
             chunks.append(chunk)
         await reader.close()
-        assert b"".join(chunks) == b'{"ok": true}'
+        assert b"".join(chunks) == b'{"ok":true}'
 
         status, _headers, body = await upstream.request("GET", "/small")
-        assert status == 200 and body == b'{"ok": true}'
+        assert status == 200 and body == b'{"ok":true}'
 
 
 @pytest.mark.asyncio

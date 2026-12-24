@@ -8,13 +8,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
-import json
 import time
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, get_type_hints
 
+from ._json import dumps as _json_dumps
 from .config import apply_env_overrides, load_config, validate
 from .di import Depends, Providers, param_is_injected
 from .errors import (
@@ -23,6 +23,7 @@ from .errors import (
     HTTPError,
     PayloadTooLarge,
     UnsupportedMediaType,
+    ValidationError,
 )
 from .http import DEFAULT_MAX_BODY, HTTPServer, Request, Response
 from .logs import Logger, access_log_from_env, level_from_env, normalize_access_log
@@ -83,6 +84,90 @@ def _is_request_annotation(annotation: Any) -> bool:
         inspect.isclass(annotation) and issubclass(annotation, Request))
 
 
+def _is_body_model(annotation: Any) -> bool:
+    """Dataclass / TypedDict / pydantic / msgspec Struct parameter =
+    request body, validated before the handler runs."""
+    if not isinstance(annotation, type):
+        return False
+    import dataclasses
+
+    return dataclasses.is_dataclass(annotation) or hasattr(
+        annotation, "__total__") or any(
+            base.__name__ in ("BaseModel", "Struct")
+            for base in annotation.__mro__[1:])
+
+
+def _validate_body(request: Request, annotation: type) -> Any:
+    """Parse + validate the JSON body into the model type; 422 with a
+    readable message on failure (never a bare 500 for bad input)."""
+    body = request.body
+    if not body:
+        raise ValidationError(
+            f"request body required: expected JSON for {annotation.__name__}")
+    # pydantic first (its own validation semantics).
+    if any(base.__name__ == "BaseModel" for base in annotation.__mro__[1:]):
+        try:
+            if hasattr(annotation, "model_validate_json"):
+                return annotation.model_validate_json(body)  # type: ignore[attr-defined]
+            from ._json import loads as _loads
+
+            return annotation.parse_obj(_loads(body))  # type: ignore[attr-defined]
+        except Exception as exc:  # noqa: BLE001 - validation boundary
+            raise ValidationError(f"invalid body: {exc}") from exc
+    try:
+        import msgspec
+
+        return msgspec.json.Decoder(annotation).decode(body)
+    except ImportError:  # pragma: no cover - msgspec is a dependency
+        pass
+    except Exception as exc:  # noqa: BLE001 - validation boundary
+        raise ValidationError(f"invalid body: {exc}") from exc
+    # Stdlib fallback: construct dataclass/TypedDict from decoded JSON.
+    from ._json import loads as _loads
+
+    try:
+        data = _loads(body)
+    except Exception as exc:  # noqa: BLE001
+        raise ValidationError(f"invalid JSON body: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValidationError("request body must be a JSON object")
+    import dataclasses
+
+    if dataclasses.is_dataclass(annotation):
+        fields = {f.name for f in dataclasses.fields(annotation)}
+        missing = [f.name for f in dataclasses.fields(annotation)
+                   if f.default is dataclasses.MISSING
+                   and f.default_factory is dataclasses.MISSING  # type: ignore[comparison-overlap]
+                   and f.name not in data]
+        if missing:
+            raise ValidationError(
+                f"invalid body: missing field(s) {', '.join(missing)}")
+        return annotation(**{k: v for k, v in data.items() if k in fields})
+    return data
+
+
+def _is_fast_sync(handler: Callable[..., Any], plan: Any,
+                  opts: dict[str, Any]) -> bool:
+    """True when the handler can be driven synchronously on the Rust
+    tokio thread: no await in its bytecode (so it cannot suspend or
+    need a running loop), simple params only, no upload enforcement.
+    Anything else takes the normal handler-loop path."""
+    if opts.get("max_size") is not None or opts.get("allowed_types"):
+        return False
+    code = getattr(handler, "__code__", None)
+    if code is None:
+        return False
+    import dis
+
+    if any(ins.opname in ("GET_AWAITABLE", "YIELD_FROM")
+           for ins in dis.get_instructions(handler)):
+        return False
+    for param in plan:
+        if param.marker is not None or _is_body_model(param.annotation):
+            return False
+    return True
+
+
 def _build_call_plan(handler: Callable[..., Any]) -> tuple[_ParamPlan, ...]:
     try:
         hints = get_type_hints(handler)
@@ -117,9 +202,21 @@ class App:
         *,
         max_body: int = DEFAULT_MAX_BODY,
         log_level: str | None = None,
+        log_format: str | None = None,
         access_log: bool | float | str | None = None,
         log_sink: Callable[[dict[str, Any]], None] | None = None,
         debug: bool = False,
+        handler_loops: int = 1,
+        title: str = "Darter",
+        version: str = "0.1.0",
+        description: str | None = None,
+        docs: bool = True,
+        openapi_path: str = "/openapi.json",
+        docs_path: str = "/docs",
+        redoc_path: str | None = "/redoc",
+        max_connections: int = 100_000,
+        shed_at: float = 0.95,
+        queue_timeout: float = 2.0,
     ) -> None:
         """access_log: per-request access line, OFF by default (a sync JSON
         line to stdout per request is expensive). True logs every request,
@@ -127,13 +224,40 @@ class App:
         Precedence: this argument > DARTER_ACCESS_LOG env > config
         ``access_log`` key > off. log_sink replaces the synchronous stdout
         sink (e.g. with a queue-backed callable). debug re-raises
-        unhandled handler exceptions instead of returning 500."""
+        unhandled handler exceptions instead of returning 500.
+        handler_loops: asyncio loops (threads) per worker process that
+        Rust-engine handlers round-robin across; >1 spreads cross-thread
+        wakeups and IO-bound handlers, but the GIL still serializes
+        Python bytecode — workers=N processes scale CPU.
+        max_connections/shed_at/queue_timeout: admission tiers — admit
+        below shed_at*max_connections, TTL-queue up to queue_timeout
+        seconds between there and max_connections, then 503."""
         self.router = Router()
         self.providers = Providers()
         self.error_handlers = ErrorHandlerRegistry()
         self.logger = Logger("darter", level=level_from_env(log_level or "info"),
-                             sink=log_sink)
-        self.shedder = Shedder()
+                             sink=log_sink, fmt=log_format)
+        if handler_loops < 1:
+            raise ValueError("handler_loops must be >= 1")
+        self.handler_loops = handler_loops
+        self.title = title
+        self.version = version
+        self.description = description
+        # OpenAPI + Swagger UI on by default (Litestar-style); docs=False
+        # disables all three routes. Schema generation only — request
+        # bodies are not validated against it.
+        self.docs_enabled = docs
+        self.openapi_path = openapi_path
+        self.docs_path = docs_path
+        self.redoc_path = redoc_path
+        self._openapi_installed = False
+        self._serving_rust = False
+        self.max_connections = max_connections
+        self.shed_at = shed_at
+        self.queue_timeout = queue_timeout
+        self.shedder = Shedder(
+            soft_limit=int(max_connections * shed_at),
+            hard_limit=max_connections)
         self.sessions = SessionStore()
         self.scheduler = Scheduler(self.logger)
         self.max_body = max_body
@@ -180,10 +304,17 @@ class App:
             from .files import parse_size
             opts["max_size"] = parse_size(opts["max_size"])
         plan = _build_call_plan(handler)  # once, not per request
+        tags = opts.pop("tags", None)
+        summary = opts.pop("summary", None)
+        status_code = opts.pop("status_code", None)
         route: Route | None = None
         for method in methods:
             route = self.router.add(path, method, handler, **opts)
             route.call_plan = plan
+            route.tags = list(tags) if tags else None
+            route.summary = summary
+            route.status_code = status_code
+            route.fast_sync = _is_fast_sync(handler, plan, opts)
         assert route is not None
         return route
 
@@ -321,8 +452,20 @@ class App:
             self._background.append(task)
             return task
         # Rust engine: no Python asyncio loop is running; use the
-        # background loop thread.
-        return asyncio.run_coroutine_threadsafe(self._guard(coro), _bg_loop())
+        # background loop thread. Carry the log/request context over:
+        # run_coroutine_threadsafe does not copy contextvars by itself.
+        from .logs import current_context
+
+        snapshot = current_context()
+
+        async def run_with_context() -> None:
+            from .logs import set_context
+
+            set_context(snapshot)
+            await self._guard(coro)
+
+        return asyncio.run_coroutine_threadsafe(
+            run_with_context(), _bg_loop())
 
     async def _guard(self, coro: Any) -> None:
         try:
@@ -395,6 +538,14 @@ class App:
                                 method=request.method, path=request.path)
 
     async def _dispatch_http(self, request: Request, route: Route) -> Response:
+        # Bind request context: every log line in this flow (handler,
+        # DI, spawn, upstream) carries request_id/method/path.
+        # Fresh context per request (sync-drive reuses tokio threads,
+        # so never inherit a previous request's bound fields).
+        from .logs import set_context
+
+        set_context({"request_id": uuid.uuid4().hex[:12],
+                     "method": request.method, "path": request.path})
         # No uuid/timing/logger-bind/access-line unless access logging is
         # opted in for this request (see App.__init__).
         assert route.handler is not None  # static routes handled in dispatch
@@ -466,6 +617,17 @@ class App:
         if not boundary:
             raise BadRequest("missing multipart boundary")
         guard = UploadGuard(None, route.allowed_types)
+        if rust_core is not None:
+            # Rust-engine path: parse in the core, same guard semantics.
+            try:
+                parts = rust_core.parse_multipart_parts(request.body, content_type)
+            except ValueError as exc:
+                raise BadRequest(str(exc)) from exc
+            for part in parts:
+                if part.filename is not None:
+                    guard.check_part_start(part.name, part.filename,
+                                           part.content_type)
+            return
 
         def check_part(name: str, filename: str | None, part_type: str | None) -> None:
             if filename is not None:
@@ -501,11 +663,22 @@ class App:
                 kwargs[name] = request
                 continue
             if param.marker is not None:
-                if param.marker.lazy:
+                if param.marker.is_factory:
+                    kwargs[name] = await self.providers.resolve_factory(
+                        param.marker.type_, cache)
+                elif param.marker.lazy:
                     kwargs[name] = self.providers.lazy(param.marker.type_, cache)
-                else:
+                elif self.providers.knows(param.marker.type_):
                     kwargs[name] = await self.providers.resolve(
                         param.marker.type_, cache)
+                else:
+                    # Depends(SomeClass) with no provider: construct it
+                    # per request (cached within the request).
+                    kwargs[name] = await self.providers.resolve_factory(
+                        param.marker.type_, cache)
+                continue
+            if _is_body_model(param.annotation):
+                kwargs[name] = _validate_body(request, param.annotation)
                 continue
             annotation = param.annotation
             provider_type: type | None = None
@@ -607,8 +780,39 @@ class App:
                 path, "GET", endpoint,
                 **{k: v for k, v in opts.items() if k in ("stream_body",)})
             route.call_plan = _build_call_plan(handler)
+            route.sse = True
             return handler
         return decorator
+
+    # -- OpenAPI ------------------------------------------------------------
+    def openapi_schema(self) -> dict[str, Any]:
+        """The generated OpenAPI 3.1 document for current routes."""
+        from .openapi import generate_openapi
+
+        return generate_openapi(self)
+
+    def _install_openapi(self) -> None:
+        """Register /openapi.json + /docs (+ /redoc) as static routes,
+        generated from the final route table. Called at serve/run time;
+        a user route on the same path wins."""
+        if not self.docs_enabled or self._openapi_installed:
+            return
+        self._openapi_installed = True
+        from .openapi import redoc_html, swagger_html
+
+        existing = {route.path for route in self.router.routes}
+        if self.openapi_path not in existing:
+            self.static_route(self.openapi_path, self.openapi_schema())
+        if self.docs_path not in existing:
+            self.static_route(
+                self.docs_path,
+                swagger_html(self.openapi_path, self.title),
+                content_type="text/html; charset=utf-8")
+        if self.redoc_path and self.redoc_path not in existing:
+            self.static_route(
+                self.redoc_path,
+                redoc_html(self.openapi_path, self.title),
+                content_type="text/html; charset=utf-8")
 
     # -- running ------------------------------------------------------------
     def has_rust_core(self) -> bool:
@@ -618,6 +822,8 @@ class App:
                     *, reuse_port: bool = False) -> Any:
         """Pure-Python engine serve (also used by tests)."""
         from .websocket import Rooms
+        self._install_openapi()
+        self._serving_rust = False
         self.rooms = Rooms()
         self._server = HTTPServer(self)
         await self._run_startup()
@@ -697,8 +903,10 @@ class App:
 
     def _run_rust(self, host: str, port: int, reuse_port: bool = False) -> None:
         assert rust_core is not None
+        self._install_openapi()
+        self._serving_rust = True
         core_server = rust_core.CoreServer()
-        core_server.set_http_entry(self._rust_entry)
+        core_server.set_http_entry(self._rust_entry_sync)
         core_server.set_ws_entry(self._rust_ws_entry)
         for route in self.router.routes:
             if route.static is not None:
@@ -711,15 +919,19 @@ class App:
                 route_id = core_server.add_route(route.method, route.path)
             assert route_id == route.id, (route_id, route.id)
         self._run_startup_sync()
-        core_server.configure(max_body=self.max_body, idle_timeout=65.0)
+        core_server.configure(
+            max_body=self.max_body, idle_timeout=65.0,
+            max_connections=self.max_connections, shed_at=self.shed_at,
+            queue_timeout=self.queue_timeout)
         if self.scheduler._jobs:
             # scheduled jobs run on the background thread's loop, since the
             # Rust engine owns the main loop
             self.scheduler.start_on(_bg_loop())
         self.logger.info("listening", host=host, port=port, engine="rust")
-        # Handlers run on the background asyncio loop; the Rust bridge
-        # schedules each coroutine onto it (into_future needs a loop).
-        core_server.serve(host, port, event_loop=_bg_loop(), reuse_port=reuse_port)
+        # Handlers run on background asyncio loop(s); the Rust bridge
+        # schedules each coroutine onto one (into_future needs a loop).
+        core_server.serve(host, port, event_loops=_bg_loops(self.handler_loops),
+                          reuse_port=reuse_port)
 
     def _run_startup_sync(self) -> None:
         try:
@@ -731,6 +943,71 @@ class App:
                                 detail="event loop already running")
 
     # -- rust bridge ---------------------------------------------------------
+    def _rust_entry_sync(self, py_request: Any) -> Any:
+        """Rust bridge entry: fast-sync routes return a PyResponse
+        directly (no handler-loop wakeup); everything else returns the
+        coroutine for the bridge to schedule on a handler loop."""
+        route_id = py_request.route_id
+        if route_id is not None and 0 <= route_id < len(self.router.routes):
+            route = self.router.routes[route_id]
+            if route.fast_sync and not self._middleware \
+                    and self.access_log is False:
+                request = Request._from_rust(py_request)
+                request.app = self
+                try:
+                    response = self._dispatch_http_sync(request, route)
+                except Exception as exc:  # noqa: BLE001 - handler boundary
+                    self.logger.error(
+                        "unhandled_error",
+                        error=f"{type(exc).__name__}: {exc}")
+                    if self.debug:
+                        raise
+                    response = Response.json(
+                        {"error": "Internal Server Error"}, status=500)
+                return _rust_response(response)
+        return self._rust_entry(py_request)
+
+    def _dispatch_http_sync(self, request: Request, route: Route) -> Response:
+        assert route.handler is not None
+        # Fresh context per request (sync-drive reuses tokio threads,
+        # so never inherit a previous request's bound fields).
+        from .logs import set_context
+
+        set_context({"request_id": uuid.uuid4().hex[:12],
+                     "method": request.method, "path": request.path})
+        try:
+            kwargs: dict[str, Any] = {}
+            path_params = request.path_params
+            for param in route.call_plan or ():
+                if param.name in path_params:
+                    kwargs[param.name] = convert_param(
+                        path_params[param.name], param.annotation)
+                elif param.is_request:
+                    kwargs[param.name] = request
+                elif param.name in request.query:
+                    kwargs[param.name] = convert_param(
+                        request.query[param.name], param.annotation)
+                elif param.default is inspect.Parameter.empty:
+                    raise BadRequest(f"missing parameter: {param.name}")
+            result = route.handler(**kwargs)
+            if inspect.iscoroutine(result):
+                # No await in bytecode: one send runs it to completion.
+                try:
+                    result.send(None)
+                except StopIteration as done:
+                    result = done.value
+                else:  # pragma: no cover - defensive; close and fail loud
+                    result.close()
+                    raise RuntimeError("fast-sync handler suspended")
+            if not isinstance(result, Response):
+                result = self._coerce_response(result)
+            return result
+        except Exception as exc:
+            if isinstance(exc, HTTPError) or \
+                    self.error_handlers.handler_for(exc) is not None:
+                return self.translate_error(exc)
+            raise
+
     async def _rust_entry(self, py_request: Any) -> Any:
         # Rust already routed: route_id + params come over the bridge.
         # Python does not re-route, re-unquote or re-parse here.
@@ -770,7 +1047,7 @@ class App:
 
     def broadcast(self, room: str, message: str | bytes, *, skip_slow: bool = False) -> Any:
         """Broadcast to a room (works on both engines)."""
-        if rust_core is not None:
+        if self._serving_rust:
             # rust engine rooms: send directly to member facades
             members = _RUST_ROOMS.get(room, ())
             return _broadcast_rust(members, message, skip_slow)
@@ -816,7 +1093,7 @@ class WsFacade:
             await self._impl.send(data)
 
     async def send_json(self, value: Any) -> None:
-        await self.send(json.dumps(value))
+        await self.send(_json_dumps(value).decode())
 
     async def receive(self) -> tuple[Any, ...]:
         if self._rust:
@@ -880,6 +1157,7 @@ def _rust_message(raw: Any) -> tuple[Any, ...]:
 
 _BG_LOOP: asyncio.AbstractEventLoop | None = None
 _BG_THREAD: Any = None
+_BG_LOOPS: list[asyncio.AbstractEventLoop] = []
 
 
 def _bg_loop() -> asyncio.AbstractEventLoop:
@@ -900,7 +1178,34 @@ def _bg_loop() -> asyncio.AbstractEventLoop:
         _BG_THREAD.start()
         while _BG_LOOP is None:  # pragma: no cover
             time.sleep(0.01)
+        if _BG_LOOP not in _BG_LOOPS:
+            _BG_LOOPS.insert(0, _BG_LOOP)
     return _BG_LOOP
+
+
+def _bg_loops(count: int) -> list[asyncio.AbstractEventLoop]:
+    """``count`` background handler loops (one thread each), created
+    once per process and reused. Loop 0 is the scheduler/spawn loop."""
+    import threading
+
+    loops = [_bg_loop()]
+    while len(_BG_LOOPS) < count:
+        ready: dict[str, asyncio.AbstractEventLoop] = {}
+
+        def runner() -> None:  # pragma: no cover - thread body
+            loop = asyncio.new_event_loop()
+            ready["loop"] = loop
+            asyncio.set_event_loop(loop)
+            loop.run_forever()
+
+        thread = threading.Thread(
+            target=runner, daemon=True,
+            name=f"darter-handler-{len(_BG_LOOPS)}")
+        thread.start()
+        while "loop" not in ready:  # pragma: no cover
+            time.sleep(0.01)
+        _BG_LOOPS.append(ready["loop"])
+    return _BG_LOOPS[:count] if count > 1 else loops
 
 
 def _broadcast_rust(members: Iterable[WsFacade], message: str | bytes,

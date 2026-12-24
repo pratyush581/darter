@@ -7,6 +7,10 @@ name = "darter"
 version = "0.1.0"
 description = "Darter: small, fast, dead-easy async web framework (Rust core)."
 requires-python = ">=3.10"
+dependencies = [
+    "tomli>=2; python_version < '3.11'",
+    "msgspec>=0.18",
+]
 
 [tool.maturin]
 # The extension is installed as darter._core next to the pure-Python package.

@@ -57,13 +57,13 @@ curl localhost:8000/healthz            # {"status": "ok"}
 | SSE | first-class: typed events, ids, retry, keepalive, resume | manual | first-class |
 | Upload limits | declarative on the route (`max_size`, `types`) | manual | manual |
 | Static/health routes | **served in Rust, zero Python crossing** | Python per request | Python per request |
-| Dependencies | **none** (≥3.11) | starlette + pydantic + … | several |
-| OpenAPI generation | ❌ not yet | ✅ | ✅ |
-| Body-model validation | ❌ not yet | ✅ pydantic | ✅ |
+| Dependencies | msgspec (stdlib JSON fallback) | starlette + pydantic + … | several |
+| OpenAPI generation | ✅ 3.1 + Swagger/ReDoc at `/docs` | ✅ | ✅ |
+| Body-model validation | ✅ dataclass/TypedDict/pydantic/msgspec, 422 | ✅ pydantic | ✅ |
 
-Honest trade: if you need OpenAPI or pydantic validation today, use
-FastAPI/Litestar. If you need long-lived connections, streaming, flow
-control and a tiny footprint, Darter is built for exactly that.
+OpenAPI/Swagger and body-model validation are built in. If you need
+long-lived connections, streaming and flow control on top, Darter is
+built for exactly that.
 
 ## Benchmarks (measured, not marketing)
 
@@ -76,24 +76,24 @@ ceiling (the Python client saturates first on the static route).
 
 | Case | req/s | p50 | p99 |
 |---|---:|---:|---:|
-| darter `/` workers=1 | 7,824 | 4.66ms | 35.63ms |
-| darter `/` workers=4 | 11,200 | 1.86ms | 60.25ms |
-| darter `/healthz` static workers=1 | 48,460 | 0.83ms | 12.76ms |
-| darter `/healthz` static workers=4 | 44,123 | 0.86ms | 15.97ms |
-| darter `/users/42?limit=10` workers=1 | 7,757 | 5.16ms | 28.24ms |
-| FastAPI `/` workers=1 | 8,713 | 5.47ms | 9.27ms |
-| FastAPI `/` workers=4 | 9,894 | 3.95ms | 48.72ms |
-| Litestar `/` workers=1 | 13,414 | 3.18ms | 12.23ms |
-| Litestar `/` workers=4 | 12,240 | 1.51ms | 63.10ms |
+| darter `/` workers=1 | 22,191 | 1.65ms | 22.44ms |
+| darter `/` workers=4 | 22,147 | 0.92ms | 58.33ms |
+| darter `/healthz` static workers=1 | 49,104 | 0.83ms | 8.44ms |
+| darter `/users/42?limit=10` workers=1 | 23,064 | 1.85ms | 13.62ms |
+| darter `POST /echo` workers=1 | 11,703 | 4.14ms | 12.93ms |
+| FastAPI `/` workers=1 | 8,250 | 5.54ms | 9.83ms |
+| Litestar `/` workers=1 | 14,792 | 3.12ms | 6.05ms |
+| Litestar `/users/42?limit=10` workers=1 | 12,512 | 3.73ms | 6.95ms |
+| Litestar `POST /echo` workers=1 | 9,966 | 4.52ms | 8.89ms |
 
-Honest read: the Python-handler path is in FastAPI's class, still behind
-Litestar (one background asyncio loop + GIL per worker, stdlib `json`).
-Workers help darter most (+43% at 4). The Rust static fast path is ~6×
-the handler path even measured through a Python client — 48k req/s is a
-floor, not a ceiling. Nothing here is near 1M req/s, and no
-Python-per-request design will be; Rust-served trivial/cached routes are
-the only route to that class. Reproduce: `python benchmarks/run.py`,
-details in [`benchmarks/README.md`](benchmarks/README.md).
+Phase 3 (msgspec JSON, sync-drive for no-await handlers, one tokio
+thread per worker — GIL thrash was the bottleneck) put the handler path
+ahead of Litestar on this box: +50% hello, +84% param route, +17% JSON
+echo (echo awaits, so it takes the handler-loop path). Static path
+~49k through a Python client is a floor, not a ceiling. Nothing here is
+near 1M req/s, and no Python-per-request design will be; Rust-served
+trivial/cached routes are the only route to that class. Full table +
+method + load-shedding proof: [`benchmarks/README.md`](benchmarks/README.md).
 
 ## Features
 
@@ -133,6 +133,19 @@ benchmarks/           measured comparisons + runner
 tests/                pytest suite over real sockets
 ```
 
+## Docker
+
+Multi-stage image (maturin wheel build → slim non-root runtime,
+`/healthz` healthcheck, `DARTER_WORKERS` env): see
+[`examples/Dockerfile`](examples/Dockerfile),
+[`examples/docker-compose.yml`](examples/docker-compose.yml) and the
+[Docker guide](docs/docker.md).
+
+```bash
+docker build -f examples/Dockerfile -t my-darter-app .
+docker run -p 8000:8000 -e DARTER_WORKERS=4 my-darter-app
+```
+
 ## Develop
 
 ```bash
@@ -149,8 +162,8 @@ mkdocs serve                        # docs at http://127.0.0.1:8000
 ## Honest state of v0.1
 
 Alpha. The Rust core, route-id dispatch, workers and static fast path are
-tested and benchmarked above. Not yet: OpenAPI, body validation,
-TLS/HTTP2, io_uring, durable session backends, request-body streaming
+tested and benchmarked above. Not yet: TLS/HTTP2, io_uring, durable
+session backends, request-body streaming
 over the Rust bridge. Sessions are in-memory per worker. The
 500K–1M-connection target is architecture, not a measured claim.
 Full accounting: [`docs/status.md`](docs/status.md).

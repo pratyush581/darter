@@ -26,6 +26,7 @@ __all__ = [
     "ServiceUnavailable",
     "Unauthorized",
     "UnsupportedMediaType",
+    "ValidationError",
 ]
 
 
@@ -86,6 +87,11 @@ class PayloadTooLarge(HTTPError):
 class UnsupportedMediaType(HTTPError):
     status = 415
     default_message = "Unsupported Media Type"
+
+
+class ValidationError(HTTPError):
+    status = 422
+    default_message = "Validation Error"
 
 
 class ServiceUnavailable(HTTPError):

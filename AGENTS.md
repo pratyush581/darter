@@ -10,7 +10,7 @@ engines.
 
 ```bash
 pip install -e '.[yaml,dev]'        # setup: editable + YAML extra + dev tools
-python -m pytest -q                 # Python tests — NOT bare `pytest`
+pytest -q                           # Python tests (bare pytest works: tests/__init__.py)
 python -m pytest -q tests/test_http.py   # one file
 ruff check darter tests             # lint
 mypy darter                         # type-check
@@ -73,7 +73,8 @@ llms.txt, docs/llms.txt, docs/llms-full.txt   agent-readable API summaries (keep
 - **Workers are shared-nothing.** `app.run(workers=N)` = N SO_REUSEPORT
   processes; rooms, sessions, app-scope DI, scheduler jobs are per-worker.
 - **Tiny footprint.** No new runtime dependencies without strong reason
-  (current: `tomli` on 3.10; PyYAML only via the `yaml` extra).
+  (current: `msgspec` for hot-path JSON with stdlib fallback, `tomli` on
+  3.10; PyYAML only via the `yaml` extra).
 
 ## Rules
 
@@ -99,7 +100,8 @@ llms.txt, docs/llms.txt, docs/llms-full.txt   agent-readable API summaries (keep
   (client-bound at high RPS). Never extrapolate to 1M req/s or
   500K–1M connections; those are unproven architecture, not results.
 - **Never invent APIs** in code, docs, or answers. Absent by design or
-  not yet built: OpenAPI generation, request-body model validation,
+  not yet built: request-body validation beyond model params (dataclass/
+  TypedDict/pydantic/msgspec body params ARE validated, 422 on failure),
   CORS/any built-in middleware, `on_shutdown`, `app.url_for` (it is
   `app.router.url_for`), wildcard/catch-all routes, `APIRouter`-style
   grouping, header/cookie/body parameter injection, multi-value query

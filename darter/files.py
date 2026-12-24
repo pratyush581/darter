@@ -5,9 +5,9 @@ Uploads are declarative on the route:
     @app.post("/upload", stream_body=True, max_size="10MB",
               types=["image/*", ".pdf"])
     async def upload(request):
-        async for name, filename, content_type, chunk in request.multipart():
+        async for name, filename, content_type, data in request.multipart():
             ...
-        # or: files = await request.save_files("/data")
+        # or: parts = request.parts()
 
 Type rules match content types with fnmatch ("image/*") or filename
 extensions (".pdf"). Downloads get streaming, Range requests and
@@ -22,14 +22,23 @@ import mimetypes
 import os
 import re
 from collections.abc import AsyncIterator, Callable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from .errors import BadRequest, PayloadTooLarge, UnsupportedMediaType
 
 if TYPE_CHECKING:
     from .http import Request, Response
 
-__all__ = ["MultipartParser", "parse_size", "send_file", "validate_type"]
+__all__ = ["MultipartParser", "Part", "parse_size", "send_file", "validate_type"]
+
+
+class Part(NamedTuple):
+    """One parsed multipart part (same shape as the Rust core's)."""
+
+    name: str
+    filename: str | None
+    content_type: str | None
+    data: bytes
 
 
 _SIZE = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*([kKmMgGtT]?)[iI]?[bB]?\s*$")
@@ -66,8 +75,8 @@ def guess_type(path: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Multipart (pure-Python engine; the Rust core has its own, faster, parser
-# and PyRequest.multipart() uses it when the wheel is present)
+# Multipart (pure-Python engine; on the Rust engine Request.parts() /
+# multipart() and the upload guard parse in the Rust core instead)
 # ---------------------------------------------------------------------------
 
 class MultipartParser:

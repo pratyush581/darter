@@ -31,10 +31,21 @@ class ProviderError(Exception):
 
 @dataclass(frozen=True)
 class Depends:
-    """Marks a parameter as injected rather than taken from the request."""
+    """Marks a parameter as injected rather than taken from the request.
 
-    type_: type
+    Two forms:
+      db: Database = Depends(Database)      # provider registered for type
+      db = Depends(get_db)                  # factory callable (sync/async),
+                                            # resolved per request, cached
+                                            # within the request
+    """
+
+    type_: Any
     lazy: bool = False
+
+    @property
+    def is_factory(self) -> bool:
+        return not isinstance(self.type_, type)
 
 
 class _Lazy:
@@ -120,6 +131,13 @@ class Providers:
             if getattr(type_, "__name__", None) == name:
                 return type_
         return None
+
+    async def resolve_factory(self, factory: Callable[..., Any],
+                              request_cache: dict[Any, Any]) -> Any:
+        """Depends(factory): call once per request, cache by factory."""
+        if factory not in request_cache:
+            request_cache[factory] = await _call(factory)
+        return request_cache[factory]
 
     async def resolve(self, type_: type, request_cache: dict[type, Any]) -> Any:
         entry = self._providers.get(type_)

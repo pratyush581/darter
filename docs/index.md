@@ -81,7 +81,7 @@ a `dict` sends JSON. No classes to subclass, no request/response plumbing.
   and caveats — including where Litestar beats us today.
 
 !!! warning "Honest limits (v0.1, alpha)"
-    No OpenAPI generation, no body-model validation, no TLS/HTTP2 yet.
+    OpenAPI 3.1 + Swagger UI at `/docs` and body-model validation are built in; no TLS/HTTP2 yet.
     Sessions are in-memory per worker. If you need those today, FastAPI or
     Litestar is the right call — see [FAQ](faq.md#when-not-to-use-darter).
 

@@ -24,7 +24,7 @@ async def test_sse_events_ids_and_last_event_id():
         body = response.body.decode()
         assert "event: tick" in body
         assert "id: 3" in body
-        assert '"n": 3' in body
+        assert '"n":3' in body
         assert body.count("\n\n") >= 3
         assert seen_last_id[-1] == "2"
 
@@ -62,4 +62,4 @@ async def test_sse_plain_strings_and_dicts():
         response = await client.request("GET", "/plain")
         body = response.body.decode()
         assert "data: raw\n" in body
-        assert '"structured": true' in body
+        assert '"structured":true' in body

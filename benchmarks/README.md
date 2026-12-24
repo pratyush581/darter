@@ -75,3 +75,61 @@ Honest read:
 (Python engine via `app.serve`), fires N keep-alive requests from one
 client connection pool, and prints req/s. Loopback Python client:
 understates server capacity — use the runner or oha/wrk for numbers.
+
+## Recorded run — 2026-12-23, Phase 3
+
+Same box/method as Phase 2 (4-core VM, Python 3.12, 50 keep-alive
+conns, 5s after 1s warmup, 0 errors; FastAPI/Litestar on
+uvicorn[standard] = httptools+uvloop). Phase 3 changes: msgspec JSON
+(stdlib fallback), sync-drive for no-await handlers (no handler-loop
+wakeup), one tokio thread per worker process (GIL thrash measured:
+24.9k req/s at 1 thread vs 13.0k at 4, hello-JSON), lazy
+params/query/headers/body.
+
+| Case | req/s | p50 | p99 |
+|---|---:|---:|---:|
+| darter `/` workers=1 | 22,191 | 1.65ms | 22.44ms |
+| darter `/` workers=4 | 22,147 | 0.92ms | 58.33ms |
+| darter `/healthz` static workers=1 | 49,104 | 0.83ms | 8.44ms |
+| darter `/healthz` static workers=4 | 43,455 | 0.87ms | 13.76ms |
+| darter `/users/42?limit=10` workers=1 | 23,064 | 1.85ms | 13.62ms |
+| darter `POST /echo` workers=1 | 11,703 | 4.14ms | 12.93ms |
+| FastAPI `/` workers=1 | 8,250 | 5.54ms | 9.83ms |
+| FastAPI `/` workers=4 | 8,635 | 2.31ms | 64.51ms |
+| FastAPI `/users/42` workers=1 | 5,547 | 7.87ms | 27.20ms |
+| FastAPI `POST /echo` workers=1 | 6,759 | 6.91ms | 11.63ms |
+| Litestar `/` workers=1 | 14,792 | 3.12ms | 6.05ms |
+| Litestar `/` workers=4 | 13,006 | 1.12ms | 63.75ms |
+| Litestar `/users/42` workers=1 | 12,512 | 3.73ms | 6.95ms |
+| Litestar `POST /echo` workers=1 | 9,966 | 4.52ms | 8.89ms |
+
+Honest read:
+
+- Handler path now beats Litestar same-method: +50% hello, +84%
+  param route, +17% JSON echo. Echo awaits `request.json()`, so it
+  takes the handler-loop path (cross-thread wakeup); no-await handlers
+  are driven synchronously on the tokio thread.
+- A/B same run: msgspec vs stdlib JSON 12.2k vs 10.8k req/s hello;
+  handler_loops=2/4 did not help (GIL contention) — default stays 1,
+  workers=N processes scale CPU. Workers=4 hello gained nothing over
+  workers=1 in this run because the Python client + 4 workers saturate
+  the 4-core box; p50 halved.
+- p99 tails are noisy on this shared VM; Litestar's p99 is better.
+  Same-box comparisons, not ceilings.
+
+## Load-shedding proof — 2026-12-23
+
+`python benchmarks/load_shed.py` (Rust engine, same box):
+
+- Tiers: max_connections=200, shed_at=0.5 (admit <100, TTL-queue to
+  200, then 503), queue_timeout=2s, 600 concurrent 1s `/slow`:
+  **200× 200** (p50 2.06s = handler + queue wait), **400× 503**
+  (p50 0.06s), recovery `GET /` 200 immediately after. No crash/hang.
+- Idle cost: 2,000 keep-alive connections held, server RSS
+  24,500KB → 37,756KB = **6.6 KB/connection** userspace RSS (kernel
+  socket buffers excluded). At the 100-connection tier cap the same
+  measure was 6.5 KB/conn.
+- Limits: client+server share the box and the fd limit (4096 here);
+  this proves tier behaviour and per-connection cost at 2,000 conns.
+  It does not prove 500K–1M connections — that needs a bigger box,
+  raised fd limits, and kernel tuning, and remains unclaimed.

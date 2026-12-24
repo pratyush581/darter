@@ -1,0 +1,18 @@
+# docker compose -f examples/docker-compose.yml up --build
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: examples/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      DARTER_WORKERS: "4"        # SO_REUSEPORT worker processes
+      DARTER_LOG_LEVEL: "info"   # or debug, or per-module: darter=debug
+      DARTER_LOG_FORMAT: "json"  # or pretty for local dev
+    restart: unless-stopped
+    # Healthcheck is defined in the Dockerfile (/healthz).
+    deploy:
+      resources:
+        limits:
+          memory: 512M
