@@ -59,7 +59,7 @@ class TestClient:
             if scheduler is not None:
                 await scheduler.stop()
         self._server.close()
-        with contextlib.suppress(TimeoutError):
+        with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
             await asyncio.wait_for(self._server.wait_closed(), timeout=5)
 
     async def request(

@@ -96,7 +96,7 @@ class TestClient:
                     await scheduler.stop()
             if self._server is not None:
                 self._server.close()
-                with contextlib.suppress(TimeoutError):
+                with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
                     await asyncio.wait_for(self._server.wait_closed(), timeout=5)
 
         future = asyncio.run_coroutine_threadsafe(shutdown(), self._loop)

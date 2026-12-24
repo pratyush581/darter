@@ -660,6 +660,7 @@ class HTTPServer:
         self.header_timeout = header_timeout
         self._writers: set[asyncio.StreamWriter] = set()
         self._busy_writers: set[asyncio.StreamWriter] = set()
+        self._conn_tasks: set[asyncio.Task[Any]] = set()
         self._inflight = 0
         self._idle = asyncio.Event()
         self._idle.set()
@@ -673,10 +674,21 @@ class HTTPServer:
         # tail) under a connection burst; 4096 matches the Rust
         # engine's listen backlog (kernel caps at net.core.somaxconn).
         return await asyncio.start_server(
-            self._handle_connection, host, port, limit=MAX_LINE,
+            self._connection_entry, host, port, limit=MAX_LINE,
             reuse_address=True, reuse_port=reuse_port or None,
             backlog=4096,
         )
+
+    async def _connection_entry(self, reader: asyncio.StreamReader,
+                                writer: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self._conn_tasks.add(task)
+        try:
+            await self._handle_connection(reader, writer)
+        finally:
+            if task is not None:
+                self._conn_tasks.discard(task)
 
     def _inflight_enter(self, writer: asyncio.StreamWriter) -> None:
         self._inflight += 1
@@ -701,14 +713,31 @@ class HTTPServer:
                     writer.close()
 
     async def drain(self, timeout: float) -> bool:
-        """Wait for in-flight dispatch/send to finish. True if drained."""
-        if self._inflight == 0:
-            return True
-        try:
-            await asyncio.wait_for(self._idle.wait(), timeout)
-            return True
-        except asyncio.TimeoutError:
-            return False
+        """Wait for in-flight dispatch/send to finish. True if drained.
+
+        Also waits for the connection handler tasks themselves: the
+        in-flight count drops right after _send(), but a small response
+        may still sit in the transport buffer until the handler closes
+        the writer. Returning (and letting asyncio.run tear the loop
+        down) before that flush closes the socket with an empty reply
+        — observed on Python 3.13 SIGTERM drain."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        if self._inflight > 0:
+            try:
+                await asyncio.wait_for(self._idle.wait(), timeout)
+            except asyncio.TimeoutError:
+                return False
+        # Busy connections break out of their keep-alive loop after the
+        # response when shutting down; idle ones were closed by
+        # begin_shutdown(). Wait for those handlers to finish flushing.
+        pending = [t for t in self._conn_tasks if not t.done()]
+        if pending:
+            remaining = max(0.0, deadline - loop.time())
+            _done, still = await asyncio.wait(pending, timeout=remaining)
+            if still:
+                return False
+        return True
 
     def close_connections(self) -> None:
         """Force-close every live connection (shutdown / test teardown).
