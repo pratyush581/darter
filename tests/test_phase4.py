@@ -348,4 +348,7 @@ def test_gc_tuning_opt_in_env_subprocess() -> None:
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     lines = result.stdout.strip().splitlines()
-    assert lines[0] == "[]" and lines[2].startswith("True (700, 10, 10)")
+    # Default GC threshold is version-dependent (700,10,10 pre-3.13;
+    # 2000,10,10 on 3.13+): assert untouched, not a hard-coded value.
+    assert lines[0] == "[]" and lines[2].startswith("True (") \
+        and not lines[2].startswith("True (100000,")

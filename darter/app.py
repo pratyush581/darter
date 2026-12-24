@@ -468,6 +468,14 @@ def _build_call_plan(handler: Callable[..., Any]) -> tuple[_ParamPlan, ...]:
         annotation = hints.get(name, param.annotation)
         param_marker: ParamMarker | None = None
         marker: Depends | None = None
+        # Python 3.10 get_type_hints wraps Annotated[...] params whose
+        # default is None in Optional[Annotated[...]]; unwrap so the
+        # marker inside is still seen.
+        if get_origin(annotation) is not Annotated:
+            for arg in get_args(annotation):
+                if get_origin(arg) is Annotated:
+                    annotation = arg
+                    break
         if get_origin(annotation) is Annotated:
             args = get_args(annotation)
             annotation = args[0] if args else annotation
@@ -2115,25 +2123,20 @@ class App:
                 installed.append(sig)
             except (NotImplementedError, RuntimeError, ValueError):
                 pass  # non-main thread / platform without signal support
-        serve_task = asyncio.ensure_future(server.serve_forever())
-        stop_task = asyncio.ensure_future(stop.wait())
+        # Do NOT use server.serve_forever(): on Python 3.13 its
+        # cancellation handler calls close_clients(), so closing the
+        # listener during shutdown() would drop in-flight connections
+        # before they drain (empty reply on SIGTERM). start_server()
+        # is already serving; just wait for the signal.
+        await server.start_serving()
         try:
-            done, _pending = await asyncio.wait(
-                {serve_task, stop_task},
-                return_when=asyncio.FIRST_COMPLETED)
-            if stop_task in done:
-                self.logger.info("shutdown_signal",
-                                 detail="draining in-flight requests")
-                await self.shutdown()
-            elif serve_task in done and serve_task.exception() is not None:
-                raise serve_task.exception()  # type: ignore[misc]
+            await stop.wait()
+            self.logger.info("shutdown_signal",
+                             detail="draining in-flight requests")
+            await self.shutdown()
         finally:
             for sig in installed:
                 loop.remove_signal_handler(sig)
-            stop_task.cancel()
-            serve_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await serve_task
 
     def _run_rust_workers(self, host: str, port: int, workers: int) -> None:
         if workers == 1:
@@ -2697,7 +2700,7 @@ class WsFacade:
                 return await waiter
             try:
                 return await asyncio.wait_for(asyncio.shield(waiter), timeout)
-            except TimeoutError:
+            except (TimeoutError, asyncio.TimeoutError):
                 raise GateTimeout(name, float(timeout)) from None
         finally:
             self._gate_waiters.pop(gate_id, None)

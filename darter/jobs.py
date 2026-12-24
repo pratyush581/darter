@@ -524,7 +524,7 @@ class JobWorker:
             except Exception:  # noqa: BLE001 - keep the loop alive
                 ran = False
             if not ran:
-                with contextlib.suppress(TimeoutError):
+                with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
                     await asyncio.wait_for(self._stop.wait(),
                                            self.poll_interval)
 
@@ -536,7 +536,7 @@ class JobWorker:
         try:
             await asyncio.wait_for(
                 asyncio.gather(*self._tasks, return_exceptions=True), timeout)
-        except TimeoutError:
+        except (TimeoutError, asyncio.TimeoutError):
             for task in self._tasks:
                 task.cancel()
             await asyncio.gather(*self._tasks, return_exceptions=True)

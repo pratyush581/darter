@@ -200,7 +200,7 @@ class WebhookDispatcher:
             await self.process_due()
             try:
                 await asyncio.wait_for(stop.wait(), poll_interval)
-            except TimeoutError:
+            except (TimeoutError, asyncio.TimeoutError):
                 pass
 
     @property

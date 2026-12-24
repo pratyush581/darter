@@ -64,7 +64,7 @@ async def test_gate_blocks_notifies_and_resumes_with_value():
         assert frame == {"type": "gate", "name": "approve", "id": 1,
                          "data": {"amount": 42}, "timeout": 5}
         # Handler is parked at the gate: nothing else arrives.
-        with pytest.raises(TimeoutError):
+        with pytest.raises((TimeoutError, asyncio.TimeoutError)):
             await asyncio.wait_for(ws.recv_text(), timeout=0.3)
         assert order == ["before"]
         await send_json(ws, {"type": "gate_response", "name": "approve",
@@ -136,7 +136,7 @@ async def test_gate_timeout_then_late_and_unknown_responses_ignored():
                              "id": 999, "value": "unknown"})
         await send_json(ws, {"type": "gate_response", "name": "other",
                              "id": 2, "value": "wrong-name"})
-        with pytest.raises(TimeoutError):
+        with pytest.raises((TimeoutError, asyncio.TimeoutError)):
             await asyncio.wait_for(ws.recv_text(), timeout=0.3)
         await send_json(ws, {"type": "gate_response", "name": "confirm",
                              "id": 2, "value": "fresh"})
