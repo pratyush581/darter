@@ -29,7 +29,7 @@ per-parameter forms.
 | Protect a route (only logged-in users)? | `user=darter.Depends(get_current_user)`; the factory raises `darter.Unauthorized` (401) when the token is missing/bad — [nesting example](#nesting-factories-that-depend-on-factories) is exactly this |
 | Share one dependency between several parameters? | Nothing to do: the same factory resolves once per request and is cached |
 | Build a dependency from another dependency? | Declare `Depends(...)` in the factory's own parameters — [nesting](#nesting-factories-that-depend-on-factories) |
-| Read a header/cookie as a typed parameter? | `darter.Header()` / `darter.Cookie()` — [below](#header-cookie-injection) |
+| Read a header/cookie as a typed parameter? | `darter.Header()` / `darter.Cookie()` — [below](#header-cookie-query-injection) |
 | Reject a malformed JSON body before my handler runs? | Annotate a parameter with a dataclass/TypedDict/pydantic/msgspec model — [body validation](#body-model-validation) |
 | Fake a dependency in tests? | `app.override(Type, fake_factory)` for provided types — see [Dependency injection](dependency-injection.md#overriding-in-tests) |
 
@@ -96,9 +96,10 @@ Rules:
 - Yield **exactly once**; the yielded value is what the handler receives.
 - Teardown runs in reverse order of resolution (innermost dependency
   first), like nested `with` blocks.
-- If the handler raises, the exception propagates into the generator at
-  the `yield` point, so `try/finally` (and `except` for rollback)
-  behave as you'd expect.
+- If the handler raises, teardown still runs, but the exception is
+  **not** thrown into the generator: only `finally` (and code after the
+  `yield`) executes — an `except` rollback branch will not fire. Put
+  cleanup in `finally`.
 - Sync generators work too (`def get_conn(): yield conn; conn.close()`).
 
 This is the place for sessions, transactions, temp files, locks —
@@ -149,9 +150,9 @@ the connection. Darter walks that chain for you, once per request, and
 unwinds cleanup in the opposite order — the connection closes after
 everything that used it.
 
-## Header & cookie injection
+## Header, cookie & query injection
 
-Headers and cookies are parameters too — no digging through `request`:
+Headers, cookies and renamed query values are parameters too — no digging through `request`:
 
 ```python
 @app.get("/me")
@@ -159,6 +160,8 @@ async def me(
     authorization: str = darter.Header(),          # required
     x_request_id: str | None = darter.Header(default=None),
     session: str | None = darter.Cookie(default=None),
+    limit: int = darter.Query(10, alias="n", description="Page size"),
+    tags: list[int] = darter.Query(default=None),  # ?tags=1,2,3 -> [1, 2, 3]
 ):
     ...
 ```
@@ -171,8 +174,12 @@ async def me(
 - A missing required header/cookie, or a value that fails conversion,
   is rejected before the handler runs (problem-details response — see
   [Battle-ready](battle-ready.md#problem-details-rfc-7807)).
-- Header/cookie parameters appear in the OpenAPI schema as
-  `in: header` / `in: cookie` parameters.
+- Header/cookie/query parameters appear in OpenAPI as
+  `in: header` / `in: cookie` / `in: query`, with `description=`
+  carried through. `Annotated[int, darter.Query(alias="query")] = 5`
+  is the equivalent Annotated form. Marker `list[X]` comma-splits
+  (`?tags=1,2,3`); a plain `list[int]` query parameter does not —
+  repeated `?tag=1&tag=2` collapses to the last value.
 
 `request.header("authorization")` and `request.cookies` still work when
 you need the raw view.
@@ -228,10 +235,10 @@ Details worth knowing:
 
 ## Resolution order (per parameter)
 
-Path capture → `Request` injection → `Depends`/`DI` marker →
-`Header()`/`Cookie()` marker → body model → provider-by-type → query
-value → Python default → error. So a path parameter named like your
-dependency still wins, and markers always beat query lookup.
+`BackgroundTasks` → `Header()`/`Cookie()`/`Query()` marker → path
+capture → `Request` injection → `Depends`/`DI` marker → body model →
+provider-by-type → query value → Python default → error. Markers win
+even over a same-named path parameter.
 
 ## Common mistakes
 

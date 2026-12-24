@@ -24,7 +24,7 @@ shipped vs partial per engine.
 
 ## Imports
 
-Top-level exports (`darter.__all__`, plus `__version__ = "0.1.0"`;
+Top-level exports (`darter.__all__`, plus `__version__ = "0.1.1"`;
 websocket gate errors `GateTimeout`/`GateClosed` are among them):
 
 ```python

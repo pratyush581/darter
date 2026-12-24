@@ -61,25 +61,28 @@ Workers are shared-nothing. Each process has its own copy of:
 
 ## Load shedding
 
-When connections pile up beyond capacity, accepting more only makes latency worse for everyone. The shedder refuses new connections at a hard limit and exposes an advisory level your handlers can use to degrade gracefully:
+When connections pile up beyond capacity, accepting more only makes
+latency worse for everyone. Admission is tiered, on **both engines**
+(the Rust core implements the same tiers): admit below
+`shed_at * max_connections`, queue briefly (up to `queue_timeout`)
+between there and `max_connections`, then refuse with `503` +
+Retry-After.
 
 ```python
-app.shedder.soft_limit = 10_000
-app.shedder.hard_limit = 20_000
+app = darter.App(max_connections=20_000, shed_at=0.5, queue_timeout=2.0)
 app.run("0.0.0.0", 8000, workers=4)
 # in a handler: if app.shedder.level >= 1: degrade
 ```
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `app.shedder.soft_limit` | `50_000` | Busy connections where `level` rises to 1 (degraded) |
-| `app.shedder.hard_limit` | `100_000` | At this limit, new connections get a bare `503` and are closed |
-| `app.shedder.level` | `0` | `0` full, `1` degraded, `2` minimal (from 90% of hard limit) |
+| `max_connections` | `100_000` | Hard limit; at it, new connections get `503` |
+| `shed_at` | `0.95` | Fraction of `max_connections` where queueing/degraded tier starts |
+| `queue_timeout` | `2.0` | Seconds a queued connection waits for a slot |
+| `app.shedder.level` | `0` | `0` full, `1` at/above soft limit, `2` at hard limit |
 
-There are no `App(...)` parameters for the limits — mutate `app.shedder` before serving, or replace it. The level has hysteresis: falling back, it stays at `2` until busy connections drop below the soft limit, then returns straight to `0`.
-
-!!! warning "Shedding is Python-engine only"
-    The shedder is never handed to the Rust core, so on the Rust engine it does not refuse connections from Python's side. Treat `app.shedder.level` as advisory there, and do not rely on shedding as your only overload protection behind the Rust engine — a load balancer or proxy limit still matters.
+Configure via `App(...)` — mutating `app.shedder.soft_limit` afterwards
+does **not** change Rust-engine admission.
 
 ## Choosing a worker count
 
@@ -92,11 +95,10 @@ For tests, or when Darter is one part of a larger asyncio program, skip `run()` 
 ```python
 server = await app.serve("127.0.0.1", 0)   # port 0 = pick a free port
 # ... run tests against the bound port ...
-server.close()
-await server.wait_closed()
+await app.shutdown()   # drain + lifespan/shutdown hooks + teardown
 ```
 
-`serve()` runs `on_start` hooks and starts the scheduler, always on the Python engine, and leaves shutdown to you. This is the form Darter's own test suite uses.
+`serve()` runs `on_start` hooks and starts the scheduler, always on the Python engine. Shut down with `await app.shutdown()` so lifespan/shutdown hooks, scheduler and DI teardown run — closing the server socket alone leaks them. This is the form Darter's own test suite uses.
 
 ## Advanced / internals
 
@@ -107,6 +109,5 @@ await server.wait_closed()
 ## Common mistakes
 
 - **Assuming shared state across workers** — rooms, sessions, caches, and jobs are all per process.
-- **Configuring the shedder via `App(...)`.** It takes no such arguments; set `app.shedder.soft_limit` / `hard_limit` before `run()`.
-- **Relying on shedding with the Rust engine.** It is not wired to the core; see the warning above.
+- **Mutating `app.shedder` after construction.** Rust admission reads `max_connections`/`shed_at`/`queue_timeout` from `App(...)`; set those instead.
 - **Unguarded top-level code** that runs again in every spawned worker. Guard `app.run(...)` with `if __name__ == "__main__":`.

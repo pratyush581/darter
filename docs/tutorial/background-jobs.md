@@ -166,8 +166,9 @@ stateDiagram-v2
 dropped connection); the breaker handles an outage (the service is down for
 minutes — retrying every request just adds load and latency). The usual
 composition is breaker outside, retry inside, so an open breaker skips the
-retries entirely: `await breaker.call(lambda: retry(fetch, url))` — or just
-use `Upstream`, which wires exactly that. One breaker per dependency, shared
+retries entirely: `await breaker.call(lambda: retry(fetch, url))`.
+(`Upstream` wires the opposite order — retry outside, breaker checked per
+attempt — so an open breaker fails each attempt fast.) One breaker per dependency, shared
 across requests (module-level), or it can never learn. Breaker state is
 per-worker memory: with `workers=4` each worker trips independently.
 
@@ -177,8 +178,11 @@ per-worker memory: with `workers=4` each worker trips independently.
 
 ```python
 from darter.runtime import Upstream
-upstream = Upstream("https://api.example.com/v1", pool_size=2)
+upstream = Upstream("https://api.example.com/v1", pool_size=16)
 status, headers, body = await upstream.request("GET", "/hello")
+# pool_size caps idle pooled connections only, not concurrency.
+# retry_options={} means defaults {"retries": 2, "backoff": 0.2};
+# pass {"retries": 0} to disable retries.
 status, headers, reader = await upstream.request_stream(
     "POST", "/chat", body=b'{"prompt": "hi"}',
     headers={"content-type": "application/json"})

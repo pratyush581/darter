@@ -9,10 +9,13 @@ Four "real app" building blocks, all stdlib-only (no new dependencies):
 | Notify another service, provably from me, with retries | `darter.webhooks` | HMAC-signed deliveries + dead-letter log |
 | Save files locally in dev, in S3 in prod | `darter.storage` | One async API, presigned URLs both sides |
 
-!!! tip "Import path matters"
-    These are submodule imports — `from darter.jobs import JobQueue`,
-    not `darter.JobQueue`. Secrets in examples are placeholders: load
-    real ones from config/environment, never commit them.
+!!! tip "Imports"
+    Main names are top-level (`darter.JobQueue`, `darter.LocalStorage`,
+    `darter.page`, …) and also importable from their submodules
+    (`from darter.jobs import JobQueue`). Submodule-only:
+    `darter.webhooks.sign`/`verify`, `darter.pagination.openapi_params`,
+    `darter.jobs.backoff_delay`. Secrets in examples are placeholders:
+    load real ones from config/environment, never commit them.
 
 ## 1. Cursor pagination
 
@@ -69,8 +72,11 @@ result = sqlite_page(conn, table="users", order_by=["id"], limit=5,
 print([row["id"] for row in result.items])     # [11, 13, 15, 17, 19]
 ```
 
-In a handler, `limit`/`cursor` arrive as query params; `openapi_params()`
-returns ready-made OpenAPI parameter dicts documenting the same bounds:
+In a handler, `limit`/`cursor` arrive as query params and appear in
+OpenAPI automatically (without min/max bounds). `openapi_params()`
+returns parameter dicts with the bounds, but there is no route
+`parameters=` option to attach them — they are only for hand-merging
+into a schema you serve yourself:
 
 ```python
 import darter
@@ -203,10 +209,27 @@ Behaviour:
 - The dispatcher is in-process. For deliveries that must survive a
   restart, enqueue a durable job whose handler calls `deliver()` —
   the queue gives persistence, this module gives signing/retries.
-- **Receivers** verify with `verify(secret, raw_body_bytes, header)`
-  — raw bytes, not re-serialised JSON — which also rejects
-  timestamps older than 5 minutes (replay window). Receivers should
-  dedupe on `X-Darter-Delivery`.
+- **Receivers** verify the raw body bytes (not re-serialised JSON);
+  timestamps outside a 5-minute window (past or future) are rejected.
+  Dedupe on `X-Darter-Delivery`:
+
+```python
+from darter.webhooks import verify   # submodule-only, not top-level
+
+@app.post("/hooks/incoming")
+async def incoming(request):
+    ok = verify(SECRET, request.body,
+                request.header("x-darter-signature", ""))
+    if not ok:
+        return 401, {"error": "bad signature"}
+    delivery_id = request.header("x-darter-delivery")  # dedupe on this
+    return {"ok": True}
+```
+
+  Note: a space after the comma in the signature header fails
+  verification, and there is no multi-secret rotation — try each
+  secret yourself during rotation. Never deliver to user-supplied
+  URLs unchecked (no SSRF guard); only 2xx counts as delivered.
 
 ## 4. Storage: local disk ⇄ S3
 
@@ -238,8 +261,9 @@ asyncio.run(main())
 ```
 
 `put` accepts bytes, a sync iterable, or an async iterable of chunks
-(local writes stream to a temp file and rename atomically, enforcing
-`max_size` as they go; `stream(key)` reads back in chunks).
+(not `str`); local writes stream to a temp file and rename atomically,
+enforcing `max_size` as they go. Reading back in chunks is
+`async for chunk in await store.stream(key)` — note the `await`.
 `get`/`info`/`exists`/`delete`/`list(prefix, limit=...)` behave the
 same on both backends, and both keep simple `store.metrics` counters.
 

@@ -27,8 +27,9 @@ Pin the alpha range (`darter>=0.1,<0.2`, i.e. `~=0.1.0`; Poetry
 `^0.1.0`), or declare it in `pyproject.toml`:
 `dependencies = ["darter>=0.1,<0.2"]` (PEP 621) /
 `darter = { version = "^0.1.0", extras = ["yaml"] }` (Poetry).
-PyPI publication is pending; until it lands, from a checkout:
-`uv sync --extra dev` then `uv run python examples/chat/app.py`.
+Published on PyPI (Linux x86_64/aarch64, macOS arm64, Windows x86_64
+wheels + sdist). From a checkout: `uv sync --extra dev` then
+`uv run python examples/chat/app.py`.
 
 The Rust core ships in the wheel where a manylinux (glibc) build matches
 your platform; on **Alpine/musl** it cannot load and Darter falls back to
@@ -177,13 +178,10 @@ worker death or deploys and do not span `workers > 1`. Resume after a
 `app.run("0.0.0.0", 8000, workers=4)` forks 4 SO_REUSEPORT worker
 processes on one port, on both engines. Workers are shared-nothing: rooms,
 sessions, app-scope DI instances, and scheduled jobs are per-worker (a
-scheduled job runs once per worker). The Python-engine children are
-daemons with no graceful-shutdown handling, and on spawn platforms the
-`App` must be picklable. Load shedding (`app.shedder`, defaults
-soft 50,000 / hard 100,000 connections) applies on the Python engine;
-limits are set by mutating `app.shedder.soft_limit`/`hard_limit` before
-serving — there are no `App(...)` parameters for them, and the shedder is
-not passed to the Rust core from Python.
+scheduled job runs once per worker). On spawn platforms the `App` must be picklable. Load shedding is
+configured on `App(max_connections=100_000, shed_at=0.95,
+queue_timeout=2.0)` and applies on both engines (Rust core included):
+admit, brief queue, then `503` + Retry-After.
 
 ### Is there CORS / auth / OpenAPI / a shutdown hook?
 
@@ -193,7 +191,8 @@ security schemes (api-key/bearer/oauth2) + per-route `security=`. CORS
 is built in (`app.add_cors(...)`), as are request-id/gzip/rate-limit
 middleware and auth *enforcement* helpers
 (`darter.api_key_dependency` / `bearer_dependency` — schemes document,
-helpers enforce; there is no user/session/JWT system). Lifespan
+helpers enforce; full OAuth2/JWT/API-key/session auth is in
+`darter.auth` — see [Auth](tutorial/auth.md)). Lifespan
 (`App(lifespan=...)`) plus `@app.on_startup`/`@app.on_shutdown` hooks
 wrap the built-in SIGTERM/SIGINT graceful drain. No `app.url_for`
 (use `app.router.url_for`); final-segment `{name:path}` catch-all
@@ -319,11 +318,11 @@ full mapping is the next section.
 | Pydantic body model parameter | Available — dataclass/TypedDict/pydantic/msgspec parameter, validated, `422` on bad input. |
 | `Header(...)` / `Cookie(...)` / `Form(...)` params | `darter.Header()` / `darter.Cookie()` available; no `Form(...)` injection (`await request.form()`, urlencoded only). |
 | `APIRouter` + `include_router(prefix=...)` | **Not yet.** Register every route on the one `App`; factor route registration into functions that take `app`. |
-| `BackgroundTasks` | `app.spawn(coro)` — fire-and-forget coroutine object; exceptions are logged, never raised; no cancellation management. |
-| `@app.on_event("startup")` / lifespan | `@app.on_start` (sync or async, zero-arg). **No shutdown hook.** |
+| `BackgroundTasks` | Same shape: `background: BackgroundTasks` parameter + `add_task`, or `Response(background=BackgroundTask(...))`; fire-and-forget is `app.spawn(coro)` / `app.background(fn, ...)`. |
+| `@app.on_event("startup")` / lifespan | `@app.on_startup` / `@app.on_shutdown`, or `App(lifespan=...)`. |
 | `HTTPException(status_code=404, detail=...)` | `raise darter.NotFound("...")` or `darter.HTTPError("...", status=410)`; error body is RFC 7807 problem details by default (`App(problem_details=False)` for legacy `{"error": message}`). Custom mapping via `@app.error(ExcType)`, handler `(exc) -> response`. |
 | `response_model=...` | **Not available.** Return a dict/list (JSON 200), a `(status, payload)` tuple, or a `darter.Response`. |
-| `CORSMiddleware` etc. | `app.add_cors(allow_origins=[...])` built in. Custom: `@app.middleware`, `async def mw(request, next_call)`; first registered is outermost; does not run for websockets/static/404/405. |
+| `CORSMiddleware` etc. | `app.add_cors(origins=[...])` built in. Custom: `@app.middleware`, `async def mw(request, next_call)`; first registered is outermost; does not run for websockets/static/404/405. |
 | `UploadFile` / `File(...)` | Route options `max_size="10MB"`, `types=[...]` (enforced when buffered), files via `request.parts()`; manual `MultipartParser`/`UploadGuard` from `darter.files` when streaming. No `request.files`. |
 | `FileResponse(path)` | `return await darter.send_file(request, path, filename=..., download=True)` — streaming, single-Range/206; must be awaited. |
 | `StreamingResponse(gen())` | Return an async generator from the handler (coerced to an SSE stream), `darter.Response.stream(source)`, or `@app.sse(...)` / `darter.sse_response(request, source, retry=..., keepalive=...)` for real SSE. |
@@ -343,7 +342,7 @@ full mapping is the next section.
 | DTOs / dataclass body params | Dataclass/TypedDict/pydantic/msgspec body params validated (`422`); no DTO layer. |
 | `Router` / `Controller` | **Not yet.** One flat `App`; group by registering routes from helper functions. |
 | `background_tasks` / `BackgroundTask` | `app.spawn(coro)`; recurring jobs via `@app.schedule(seconds)` (first run after `seconds`, drifts by job duration). |
-| `on_startup` / `on_shutdown` / lifespan | `@app.on_start` only; **no shutdown hook**. |
+| `on_startup` / `on_shutdown` / lifespan | Same names: `@app.on_startup` / `@app.on_shutdown`, or `App(lifespan=...)`. |
 | Exception handlers dict | `@app.error(ExcType)` decorator; most specific MRO class wins; returning `None` falls through to the default mapping. |
 | Middleware classes (CORS, compression, sessions…) | CORS built in (`app.add_cors`); otherwise one function form: `@app.middleware`, `mw(request, next_call)`. |
 | `UploadFile` multipart | Declarative `max_size`/`types` when buffered, files via `request.parts()`; manual `MultipartParser` + `UploadGuard` (`darter.files`) when `stream_body=True`. |

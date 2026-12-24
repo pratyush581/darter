@@ -141,7 +141,7 @@ from .tenancy import (
 from .webhooks import Delivery, WebhookDispatcher
 from .websocket import GateClosed, GateTimeout
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "DI",

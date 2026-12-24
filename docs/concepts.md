@@ -71,12 +71,11 @@ very high req/s. A Python handler per request cannot do 1M req/s/box
 
 ## Load shedding: degrade, don't die
 
-The Python engine admits connections through a tiered shedder
-(`app.shedder`, soft 50k / hard 100k by default): at the hard limit new
-connections get a bare `503` instead of dragging everyone down;
-`app.shedder.level` (0/1/2) lets handlers degrade gracefully. Honest
-limit: the shedder is **not yet wired into the Rust core** — see
-[Status](status.md).
+Admission is tiered on both engines (Rust core included):
+`App(max_connections=100_000, shed_at=0.95, queue_timeout=2.0)` admits
+below the soft tier, queues briefly, then refuses with `503` +
+Retry-After instead of dragging everyone down. `app.shedder.level`
+(0/1/2) lets handlers degrade gracefully.
 
 ## Access log is off by default
 
