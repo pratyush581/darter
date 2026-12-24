@@ -1,57 +1,22 @@
-/* Darter docs polish: landing hero + cards. Palette stays Material teal /
-   deep-orange so light/dark both work without custom colour variables. */
-
-.darter-hero {
-  text-align: center;
-  padding: 2.2rem 1rem 1.2rem;
-}
-.darter-hero .darter-hero__bolt {
-  font-size: 2.6rem;
-  line-height: 1;
-}
-.darter-hero h1 {
-  font-weight: 800;
-  letter-spacing: -0.02em;
-  margin: 0.4rem 0 0.2rem;
-}
-.darter-hero .darter-hero__tagline {
-  font-size: 1.15rem;
-  opacity: 0.85;
-  max-width: 44rem;
-  margin: 0 auto 1rem;
-}
-.darter-hero .md-button {
-  margin: 0.2rem 0.3rem;
-}
-.darter-hero .darter-hero__badges {
-  margin-top: 1rem;
-  font-size: 0.85rem;
-  opacity: 0.8;
-}
-.darter-hero .darter-hero__badges img {
-  vertical-align: middle;
-}
-
-/* Benchmark strip on the landing page */
-.darter-stats {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
-  gap: 0.8rem;
-  margin: 1.2rem 0;
-  text-align: center;
-}
-.darter-stats .darter-stat {
-  border: 1px solid var(--md-default-fg-color--lightest);
-  border-radius: 0.6rem;
-  padding: 0.9rem 0.5rem;
-}
-.darter-stats .darter-stat__num {
-  display: block;
-  font-size: 1.5rem;
-  font-weight: 800;
-  color: var(--md-primary-fg-color);
-}
-.darter-stats .darter-stat__label {
-  font-size: 0.8rem;
-  opacity: 0.8;
-}
+/* Darter 2026: logo palette deep navy #081c28, teal #0d9488, amber #f59e0b */
+:root{--md-primary-fg-color:#0b2e3d;--md-primary-fg-color--light:#123a4a;--md-primary-fg-color--dark:#081c28;--md-accent-fg-color:#d97706}
+[data-md-color-scheme="slate"]{--md-default-bg-color:#0a1620;--md-primary-fg-color:#0b2e3d;--md-accent-fg-color:#fbbf24}
+.md-header{background:linear-gradient(90deg,#081c28,#123a4a);box-shadow:0 1px 0 rgba(45,212,191,.25)}
+.md-header__button.md-logo img{height:2rem;width:2rem;border-radius:.45rem}
+.md-tabs{background:#0b2e3d}
+.darter-hero{text-align:center;padding:3rem 1rem 1.6rem;background:radial-gradient(ellipse at 50% 0%,rgba(13,148,136,.18),transparent 65%);border-radius:1rem}
+.darter-hero__logo{border-radius:1.4rem;box-shadow:0 12px 40px rgba(8,28,40,.35)}
+.darter-hero h1{font-weight:850;letter-spacing:-.03em;font-size:3.2rem;margin:.6rem 0 .2rem}
+.darter-hero__tagline{font-size:1.2rem;opacity:.88;max-width:44rem;margin:0 auto 1.2rem}
+.darter-hero .md-button{margin:.25rem;border-radius:2rem;padding:.55rem 1.3rem}
+.darter-hero .md-button--primary{background:#0d9488;border-color:#0d9488}
+.darter-hero__badges{margin-top:1rem;font-size:.85rem;opacity:.8}
+.darter-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(10rem,1fr));gap:.8rem;margin:1.4rem 0;text-align:center}
+.darter-stat{border:1px solid var(--md-default-fg-color--lightest);border-radius:.9rem;padding:1rem .5rem;background:var(--md-code-bg-color)}
+.darter-stat__num{display:block;font-size:1.55rem;font-weight:850;color:#0d9488}
+[data-md-color-scheme="slate"] .darter-stat__num{color:#2dd4bf}
+.darter-stat__label{font-size:.8rem;opacity:.82}
+.grid.cards>ul>li,.grid.cards>.card{border-radius:.9rem;transition:transform .15s,box-shadow .15s}
+.grid.cards>ul>li:hover{transform:translateY(-3px);box-shadow:0 10px 30px rgba(8,28,40,.18);border-color:#0d9488}
+.md-typeset table:not([class]){border-radius:.7rem;overflow:hidden}
+.md-typeset code{border-radius:.35rem}
