@@ -36,8 +36,13 @@ flowchart TD
 ```
 
 **Lifecycle, honestly:** all of this is in-process. Spawned and scheduled
-work dies with the process (deploy, crash, `SIGKILL`) — nothing is persisted
-or replayed, and there is no job queue, no cross-worker coordination, and no
+work dies with the process (deploy, crash, `SIGKILL`) — nothing here is
+persisted or replayed. When work must survive a restart, use the durable
+SQLite job queue in `darter.jobs` (`JobQueue`/`JobWorker`: leases,
+retries with backoff, dead letters — see
+[pagination, jobs, webhooks & storage](pagination-jobs-webhooks-storage.md));
+it is single-host (SQLite file, not NFS/cross-host). For the in-process
+tools on this page there is no cross-worker coordination, and no
 "run exactly once" guarantee. If losing the job would lose money or data,
 you need a real queue (Celery/RQ/Arq + Redis, or a database outbox table);
 Darter's tools are for work that is safe to lose or redo.

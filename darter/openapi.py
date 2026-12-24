@@ -3,6 +3,12 @@
 Security schemes declared with app.add_security_scheme land in
 components.securitySchemes (Swagger UI Authorize button); per-route
 security= and App(security=) land on operations / the document root.
+When an OAuth2 scheme is registered, the Swagger page gets an
+``oauth2RedirectUrl`` (``<docs_path>/oauth2-redirect``, served by
+darter) so the Authorize redirect completes; when the scheme came
+from ``darter.auth.OAuth2Config`` (or ``App(oauth=...)``), PKCE is
+enabled via Swagger's ``initOAuth``. Register that exact redirect
+URI (scheme + host + path) with your identity provider.
 Header()/Cookie()/Query() parameters appear with their real location.
 Error responses use the RFC 7807 Problem schema
 (application/problem+json) unless problem_details=False.
@@ -24,12 +30,15 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import html
 import inspect
+import json
 import re
 import typing
 from typing import Any
 
-__all__ = ["generate_openapi", "redoc_html", "swagger_html"]
+__all__ = ["generate_openapi", "oauth2_redirect_html", "redoc_html",
+           "swagger_html"]
 
 _PRIMITIVES: dict[Any, dict[str, Any]] = {
     str: {"type": "string"},
@@ -232,6 +241,9 @@ def generate_openapi(app: Any) -> dict[str, Any]:
     prefix = getattr(app, "prefix", "") or ""
     skip_paths = {prefix + path for path in
                   (app.openapi_path, app.docs_path, app.redoc_path) if path}
+    if app.docs_path:
+        skip_paths.add(prefix + app.docs_path.rstrip("/")
+                       + "/oauth2-redirect")
     for route in app.router.routes:
         if route.websocket or route.path in skip_paths:
             continue
@@ -413,30 +425,96 @@ def _security_requirement(spec: Any) -> list[dict[str, list[str]]]:
     return [{name: scopes} for name, scopes in normalize_security(spec)]
 
 
-def swagger_html(openapi_path: str, title: str) -> str:
+def swagger_html(openapi_path: str, title: str, *,
+                 oauth: Any = None,
+                 oauth_redirect_path: str | None = None) -> str:
     """Swagger UI page. Assets load from CDN (no vendored JS); offline,
-    the page degrades to a note plus the raw schema link."""
+    the page degrades to a note plus the raw schema link.
+
+    ``oauth`` is a ``darter.auth.OAuth2Config`` (duck-typed: anything
+    with ``swagger_init_oauth()``): its PKCE config is passed as
+    Swagger's ``initOAuth``. ``oauth_redirect_path`` is the path of
+    the darter-served redirect page; it is sent to the provider as
+    ``window.location.origin + path`` so the registered redirect URI
+    matches the deployment's scheme/host. Either one switches the
+    Authorize flow from paste-a-token to a real redirect."""
+    options: dict[str, Any] = {"url": openapi_path, "dom_id": "#swagger-ui",
+                               "persistAuthorization": True}
+    if oauth is not None:
+        options["initOAuth"] = oauth.swagger_init_oauth()
+    config_js = json.dumps(options)
+    if oauth_redirect_path:
+        # oauth2RedirectUrl must be absolute for the provider; build it
+        # from the page origin at runtime (proxy/host agnostic).
+        config_js = (config_js[:-1]
+                     + ", \"oauth2RedirectUrl\": window.location.origin + "
+                     + json.dumps(oauth_redirect_path) + "}")
+    safe_title = html.escape(title)
+    safe_path = html.escape(openapi_path, quote=True)
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
-<title>{title} — API docs</title>
+<title>{safe_title} — API docs</title>
 <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css">
 </head><body>
 <div id="swagger-ui"></div>
 <noscript><p>Swagger UI needs JavaScript and network access to the CDN.
-The raw schema is at <a href="{openapi_path}">{openapi_path}</a>.</p></noscript>
+The raw schema is at <a href="{safe_path}">{safe_path}</a>.</p></noscript>
 <p id="offline" hidden>Could not load Swagger UI assets from the CDN
 (offline?). The raw OpenAPI schema is at
-<a href="{openapi_path}">{openapi_path}</a>.</p>
+<a href="{safe_path}">{safe_path}</a>.</p>
 <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"
         onerror="document.getElementById('offline').hidden=false"></script>
 <script>
 if (window.SwaggerUIBundle) {{
-  SwaggerUIBundle({{url: "{openapi_path}", dom_id: "#swagger-ui",
-    persistAuthorization: true}});
+  SwaggerUIBundle({config_js});
 }} else {{
   document.getElementById('offline').hidden = false;
 }}
 </script></body></html>"""
+
+
+def oauth2_redirect_html() -> str:
+    """The page the identity provider redirects back to after Swagger
+    UI's Authorize flow. Hands the code/state (or error) to the opener
+    window's ``swaggerUIRedirectOauth2`` and closes itself — the
+    contract Swagger UI expects from ``oauth2RedirectUrl``. Served by
+    darter at ``<docs_path>/oauth2-redirect`` when an OAuth2 scheme is
+    registered; contains no secrets and sets no cookies."""
+    return """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>OAuth2 redirect</title></head><body>
+<script>
+(function () {
+  var qp = new URLSearchParams(window.location.search);
+  var hash = new URLSearchParams(window.location.hash.slice(1));
+  function get(name) { return qp.get(name) || hash.get(name); }
+  var oauth2 = window.opener && window.opener.swaggerUIRedirectOauth2;
+  if (oauth2) {
+    var sentState = oauth2.state;
+    var redirectUrl = oauth2.redirectUrl;
+    var isValid = (get("state") === sentState);
+    if ((get("code") || get("access_token") || get("error")) && isValid) {
+      oauth2.callback({auth: oauth2.auth, token: {
+        code: get("code"), access_token: get("access_token"),
+        token_type: get("token_type"), expires_in: get("expires_in"),
+        scope: get("scope"), state: get("state"),
+        session_state: get("session_state"), error: get("error"),
+        error_description: get("error_description"),
+        error_uri: get("error_uri")}, isValid: isValid,
+        redirectUrl: redirectUrl});
+    } else {
+      oauth2.errCb({authId: oauth2.auth.schema.get("name"),
+        source: "auth", level: "warning",
+        message: "Authorization may be unsafe, passed state was changed " +
+                 "in server. The passed state wasn't returned from " +
+                 "auth server."});
+    }
+  }
+  window.close();
+})();
+</script>
+<p>Authorization complete — you can close this window.</p>
+</body></html>"""
 
 
 def redoc_html(openapi_path: str, title: str) -> str:

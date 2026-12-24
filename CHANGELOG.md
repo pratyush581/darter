@@ -6,6 +6,33 @@ Darter follows [Semantic Versioning](https://semver.org); while `0.x`,
 minor releases may break APIs — breaking changes are marked
 **Breaking** below with migration notes.
 
+## [Unreleased] — Phase 5: production building blocks
+
+### Added
+
+- **Auth** (`darter.auth`): OAuth2/JWT verification with JWKS
+  (RS256/ES256 via the new `darter[auth]` cryptography extra; HS256
+  stdlib), API keys, multi-header tokens, signed session cookies +
+  CSRF, scope enforcement (401/403/503). Swagger Authorize runs the
+  authorization-code + PKCE redirect (`<docs>/oauth2-redirect` served
+  by darter; `App(oauth=...)` or `OAuth2Config.security_scheme()`).
+- **Kernel** (`darter.kernel`, Rust stores + Python fallback):
+  token-bucket rate limiting, idempotency keys, single-flight cache.
+  Stores are per worker process.
+- **Data**: signed cursor pagination (`darter.pagination`), durable
+  single-host SQLite jobs (`darter.jobs`), signed webhooks with
+  retries/DLQ (`darter.webhooks`), local + S3 storage with presigned
+  URLs (`darter.storage`; S3 put single-part buffered).
+- **Platform**: tenancy (`darter.tenancy`), audit log with redaction
+  (`darter.audit`), feature flags with %-rollout/kill switch
+  (`darter.flags`), deny-by-default admin page (`darter.admin`,
+  `app.mount_admin(...)`). `request.state["route_path"]` carries the
+  route pattern to outer middleware. Main Phase 5 names are exported
+  from `darter` top-level.
+- Security enforcement: route scopes reach verifiers that accept
+  them; an `HTTPError` raised by a verifier (403/503) is no longer
+  flattened to 401.
+
 ## [Unreleased] — Phase 4: battle-ready, docs & trust
 
 ### Added

@@ -48,6 +48,10 @@ Labels:
 | Benchmarks | Shipped harness + recorded same-box results (client-bound; see README) | `benchmarks/` |
 | 500K–1M connections | Not demonstrated | 2,000 idle conns measured at 6.6 KB/conn RSS; defaults cap at 100K |
 | abi3 wheel | Shipped config (`abi3-py310`; one CI platform, no publish step) | `crates/darter-py/Cargo.toml`, `crates/darter-py/pyproject.toml`, `.github/workflows/ci.yml` |
+| Auth (OAuth2/JWT/API keys/sessions) | Shipped (Phase 5; RS256/ES256 need `cryptography` extra) | `darter/auth.py`, `tests/test_auth.py`, `tutorial/auth.md` |
+| Kernel rate-limit/idempotency/cache | Shipped (Phase 5; Rust stores + Python fallback, per-worker) | `crates/darter-core/src/kernel.rs`, `darter/kernel.py`, `tests/test_kernel.py` |
+| Pagination / durable jobs / webhooks / storage | Shipped (Phase 5; jobs single-host SQLite, S3 put single-part buffered) | `darter/pagination.py`, `darter/jobs.py`, `darter/webhooks.py`, `darter/storage.py` |
+| Tenancy / audit / flags / admin | Shipped (Phase 5; admin deny-by-default) | `darter/tenancy.py`, `darter/audit.py`, `darter/flags.py`, `darter/admin.py` |
 
 ## Rust core
 
@@ -773,15 +777,17 @@ Shipped, both engines unless noted. Tests: `tests/test_cli.py`,
   response-model OpenAPI schemas; guards as first-class route/app
   objects beyond security schemes + Depends.
 - Channels/pub-sub (cross-worker websocket fan-out), durable/cross-
-  worker sessions, durable background job queue with retries.
-- Shared-store rate limiting (Redis) and per-route limits; middleware
-  on websockets and router 404/405/static fast path.
+  worker sessions. (Durable job queue shipped in Phase 5 as
+  single-host SQLite — see below; cross-host queue still not.)
+- Shared-store rate limiting (Redis) and per-route limits (Phase 5
+  kernel limits are per-worker); middleware on websockets and router
+  404/405/static fast path.
 - HTTP/2, server TLS, sendfile/zero-copy, streaming request bodies
   over the Rust bridge, multi-range + conditional `send_file`.
 - Async template rendering, template reload in `--reload`, watching
   non-Python files for reload, worker supervision/restart policy.
-- Pagination helpers, ASGI compatibility layer, Scalar docs UI,
-  websocket test client.
+- ASGI compatibility layer, Scalar docs UI, websocket test client.
+  (Pagination helpers shipped in Phase 5 — see below.)
 - Wheel matrix (linux x86_64 + aarch64, macOS) with a publish step;
   arm64 CI verification before claiming Graviton support.
 ## Phase 4 additions (unreleased — verify against final code)
@@ -861,3 +867,56 @@ shipped evidence:
   on_shutdown/catch-all/delete_cookie) removed from AGENTS.md,
   CONTRIBUTING, api.md, faq, llms.txt/llms-full.txt; doc snippets for
   the new APIs executed in `tests/test_docs_examples.py`.
+
+## Phase 5 additions (differentiators, this branch)
+
+Four building-block groups, stdlib-only except where noted; main names
+exported top-level (`from darter import JWTVerifier, JobQueue, ...`),
+full surface in the submodules. Tutorials:
+`tutorial/auth.md`, `tutorial/rate-limit-idempotency-cache.md`,
+`tutorial/pagination-jobs-webhooks-storage.md`,
+`tutorial/tenancy-audit-flags-admin.md`.
+
+- **Auth** (`darter.auth`): OAuth2/JWT verification with JWKS
+  (TTL cache, rotation refetch rate-limited, stale-on-error → 503 not
+  401), scope checks (401 vs 403), API-key store (hashed, per-worker
+  in-memory), multi-header tokens, signed session cookies + CSRF.
+  HS256/sessions/API keys are stdlib; **RS256/ES256 need the optional
+  `cryptography` package** (`darter[auth]` extra in both pyprojects) —
+  without it, verifying an RS/ES token raises `AuthConfigError`
+  naming the install. Swagger Authorize runs the real authorization-
+  code + PKCE redirect: `/docs` gets `initOAuth` +
+  `oauth2RedirectUrl`, darter serves `<docs>/oauth2-redirect`
+  (prefix-aware; register `<origin><docs>/oauth2-redirect` with the
+  IdP). Route scopes (`security=[{"oauth2": ["read"]}]`) reach
+  verifiers that accept them; an `HTTPError` from a verifier (403/
+  503) is no longer flattened to 401.
+- **Kernel** (`darter.kernel` + `crates/darter-core/src/kernel.rs`):
+  token-bucket rate limiting, idempotency keys, single-flight cache
+  on sharded Rust stores with an identical Python fallback
+  (`kernel_backend()`). **Per-worker stores**: at `workers=N` the
+  effective rate limit is N × configured, an idempotency key landing
+  on another worker re-executes, caches are per-worker; pass a shared
+  `store=` for a global guarantee. Overhead (in-process, best of 3,
+  100k iterations, `benchmarks/kernel_overhead.py`): rate
+  `try_acquire` 1.78 µs Rust vs 4.26 µs Python; idempotency replay
+  0.59 vs 0.98 µs; cache hit 3.25 vs 2.69 µs (Rust not faster there —
+  the decorator overhead dominates); HS256 verify 34.4 µs, auth
+  middleware pass 37.4 µs.
+- **Data** (`darter.pagination`/`jobs`/`webhooks`/`storage`): signed
+  cursor (keyset) pagination for lists + SQLite; durable jobs on
+  **single-host SQLite** (WAL, leases, backoff retries, dead letters,
+  at-least-once — not NFS/cross-host); signed webhooks (HMAC +
+  timestamp tolerance, retry schedule, bounded DLQ); local + S3
+  storage with presigned URLs — **S3 `put` is single-part and buffers
+  the object in memory** (no multipart upload; multi-GB out of scope).
+- **Platform** (`darter.tenancy`/`audit`/`flags`/`admin`): tenant
+  resolution (header/subdomain/path/JWT) + per-tenant config overlay;
+  audit log with secret redaction and memory/JSONL/callback sinks
+  (per-process state); feature flags (config/env, tenant/user
+  targeting, deterministic %-rollout, kill switches, per-process
+  definitions); read-only admin page, **deny-by-default** — no token
+  (`token=`/`DARTER_ADMIN_TOKEN`) or a wrong one returns 404, token
+  only via header, never query string. `app.mount_admin(...)` helper;
+  `request.state["route_path"]` (route pattern) is set before outer
+  middleware on HTTP and websockets, both engines.

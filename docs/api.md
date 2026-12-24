@@ -37,6 +37,17 @@ from darter import (
     api_key_dependency, bearer_dependency,
     RequestIdMiddleware, GZipMiddleware, RateLimitMiddleware,
     GateTimeout, GateClosed,
+    # Phase 5 main names (full surface in the submodules):
+    OAuth2Config, JWTVerifier, JWKSClient, ApiKeyStore, SessionAuth,
+    AuthMiddleware, MultiHeaderAuth, User, require_scopes,
+    TokenBucketRateLimiter, TokenBucketMiddleware, IdempotencyStore,
+    IdempotencyMiddleware, cache, kernel_backend,
+    Page, CursorCodec, page, paginate_list, sqlite_page,
+    Job, JobQueue, JobStore, JobWorker, WebhookDispatcher,
+    Storage, LocalStorage, S3Storage,
+    Tenant, TenantMiddleware, current_tenant, require_tenant,
+    AuditLog, AuditMiddleware, Flags, Flag,
+    mount_admin, make_admin_handler,
     ConfigError, ProviderError, HTTPError, BadRequest, Unauthorized,
     Forbidden, NotFound, MethodNotAllowed, PayloadTooLarge,
     UnsupportedMediaType, ServiceUnavailable, TooManyRequests,
@@ -60,9 +71,21 @@ Everything else must be imported from its submodule:
 | `darter.errors` | `HTTPException`, `RequestTimeout`, `error_response`, `default_error_handler`, `ErrorHandlerRegistry` |
 | `darter.app` | `WsFacade` (the object websocket handlers actually receive) |
 | `darter.sse` | `SSEValue` |
+| `darter.auth` | `ApiKeyRecord`, `HeaderToken`, `Session`, `AuthConfigError`, `precheck_jwt`, `sign_hs256`, `pkce_pair`, `generate_api_key`, `hash_api_key` (also top-level) |
+| `darter.kernel` | `Decision`, `KernelRateLimitMiddleware`, `ip_key`, `header_key`, `api_key_key`, `tenant_key`, `user_key`, `composite_key` (also top-level) |
+| `darter.pagination` | `InvalidCursor`, `clamp_limit`, `openapi_params` |
+| `darter.jobs` | `backoff_delay` |
+| `darter.webhooks` | `Delivery` (also top-level), `sign`, `verify` |
+| `darter.storage` | `ObjectInfo`, `StorageError`, `InvalidKey`, `ObjectNotFound`, `ObjectTooLarge`, `UnsupportedContentType`, `validate_key` (also top-level) |
+| `darter.tenancy` | `current_tenant_id`, `tenant_config`, `tenant_context` (also top-level) |
+| `darter.audit` | `AuditEvent`, `MemorySink`, `JsonlSink`, `CallbackSink`, `query_events`, `redact` (also top-level) |
+| `darter.admin` | `collect_admin_snapshot` (also top-level) |
 
-Runtime dependencies: none on Python ≥ 3.11; `tomli` on 3.10; YAML config
-needs the `yaml` extra (PyYAML): `uv add 'darter[yaml]'`.
+Runtime dependencies: `msgspec` (stdlib JSON fallback), `tomli` on
+3.10; YAML config needs the `yaml` extra (PyYAML): `uv add
+'darter[yaml]'`; RS256/ES256 JWT verification needs the `auth` extra
+(cryptography): `uv add 'darter[auth]'` — HS256, sessions and API keys
+are stdlib-only.
 
 ## App
 
@@ -1293,6 +1316,135 @@ app = darter.App(access_log=0.1, log_sink=records.append, log_level="debug")
 app.logger.info("example_ready", hint="try /ws/demo")
 ```
 
+## Phase 5 building blocks
+
+Main names are top-level exports; tutorials carry the worked examples
+(`tutorial/auth.md`, `tutorial/rate-limit-idempotency-cache.md`,
+`tutorial/pagination-jobs-webhooks-storage.md`,
+`tutorial/tenancy-audit-flags-admin.md`). Honest limits first:
+kernel stores, the API-key store, flags and audit state are
+**per worker process**; durable jobs are **single-host SQLite**;
+S3 `put` is **single-part, buffered in memory**; RS256/ES256 JWT
+needs the **`auth` extra** (cryptography); the admin page is
+**deny-by-default** (404 without a token).
+
+```python
+# darter.auth — verify tokens your IdP issues; darter does not run
+# the OAuth dance for your app (Swagger Authorize does, see below).
+oauth = OAuth2Config(issuer, audience=None, authorization_url=None,
+                     token_url=None, jwks_url=None, refresh_url=None,
+                     scopes={}, flows=("authorization_code",
+                                        "client_credentials"),
+                     client_id=None)  # client_id: Swagger prefill only
+verifier = JWTVerifier(config=None, *, issuer=None, audience=None,
+                       jwks=None, jwks_fetcher=None, hs256_secret=None,
+                       algorithms=None, leeway=60.0, required_scopes=(),
+                       require_sub=True, clock=time.time)
+await verifier.verify(token, scopes=()) -> User  # 401/403/503 problem
+verifier.dependency(*required_scopes)            # Depends factory
+verifier.middleware(exclude_paths=(), required_scopes=())
+app.add_security_scheme("oauth2", oauth.security_scheme(verifier))
+@app.get("/items", security=[{"oauth2": ["read:items"]}])  # route
+# scopes reach the verifier; missing scope -> 403, bad token -> 401,
+# JWKS down with no usable cache -> 503.
+# Swagger: /docs gets initOAuth (PKCE S256) + oauth2RedirectUrl and
+# darter serves <docs>/oauth2-redirect whenever an oauth2 scheme is
+# registered (App(oauth=oauth) also works). Register
+# <origin><docs>/oauth2-redirect as a redirect URI with the IdP.
+ApiKeyStore(*, max_keys=..., clock=...)  # .add/.generate/.revoke/
+# .verify(raw_key, scopes=()) -> User|None (403 if scope missing)
+# .dependency(*scopes, header="X-API-Key"), .security_scheme(header=)
+SessionAuth(secrets, *, cookie_name=..., csrf_cookie_name=...,
+            csrf_header=..., max_age=..., secure=True,
+            same_site=..., path="/", domain=None, clock=...)
+# .issue(response, user) / .require(request) / .verify_csrf(request,
+# session) / .dependency(*scopes, csrf=False) / .middleware(...)
+MultiHeaderAuth([HeaderToken(header, verify=..., scopes=...), ...])
+require_scopes(*required, state_key="auth")  # Depends guard, 401/403
+sign_hs256(claims, secret, *, kid=None, headers=None)  # tests/internal
+pkce_pair() -> (verifier, challenge)
+
+# darter.kernel — Rust stores when the wheel is present, identical
+# Python fallback otherwise; kernel_backend() -> "rust"|"python".
+TokenBucketRateLimiter(limit, window=60.0, *, burst=None,
+                       refill_per_sec=None, max_keys=..., shards=...,
+                       backend="auto", clock=None)
+limiter.try_acquire(key, cost=1) -> Decision(allowed, remaining,
+# retry_after, reset_after, limit, capacity)
+app.add_middleware(TokenBucketMiddleware(limit, window=60.0, *, key=None,
+                                        cost=..., exclude_paths=(),
+                                        backend="auto", ...))
+app.add_middleware(IdempotencyMiddleware(ttl=..., *, header=
+                   "idempotency-key", required=False, backend="auto",
+                   ...))  # replay stored response for same key+body
+@cache(ttl=60.0, *, swr=0.0, max_entries=1024, vary=(), key=None,
+       statuses=(200,), backend="auto")   # single-flight
+# key extractors: ip_key(), header_key(name), api_key_key(),
+# tenant_key(), user_key(), composite_key(*extractors)
+
+# darter.pagination — signed keyset cursors (not offset).
+page(items, *, cursor=None, limit=None, key=None, codec=None,
+     secret=None, default_limit=20, max_limit=100) -> Page
+sqlite_page(conn, *, table, order_by, columns=("*",), cursor=None,
+            limit=None, where=None, params=(), codec=None, ...) -> Page
+Page.items / .limit / .next_cursor / .prev_cursor / .has_next /
+# .has_prev / .to_dict()
+CursorCodec(secret, *, max_age=None, clock=...)  # sign/verify cursors
+
+# darter.jobs — durable, single-host SQLite, at-least-once.
+queue = JobQueue(path, *, lease_seconds=..., backoff_base=...,
+                 backoff_max=..., jitter=True, clock=..., rand=...)
+queue.enqueue(name, payload=None, *, delay=0.0, run_at=None,
+              priority=0, max_attempts=3, idempotency_key=None) -> str
+# (the job id; queue.get(id) -> Job)
+worker = JobWorker(queue, handlers=None, *, concurrency=...,
+                   poll_interval=..., worker_id=None, heartbeat=...)
+@worker.handler("send_email")
+async def send_email(job): ...
+await worker.run_forever()  # or run_once() in tests
+queue.dead_letters() / .requeue_dead(id) / .metrics() / .close()
+
+# darter.webhooks — HMAC-signed deliveries with retries + DLQ.
+dispatcher = WebhookDispatcher(sender=None, *, retry_schedule=...,
+                               max_attempts=..., timeout=..., ...)
+await dispatcher.deliver(url, *, event, payload, secret) -> Delivery
+from darter.webhooks import sign, verify  # receiver-side check on
+# the raw body bytes; stale timestamps rejected (tolerance=300s)
+
+# darter.storage — one interface, local disk or S3 (SigV4, stdlib).
+LocalStorage(root, *, max_size=..., allowed_content_types=None,
+             secret=None, base_url=None)
+S3Storage(bucket, *, region=..., access_key=..., secret_key=...,
+          session_token=None, endpoint=None, max_size=..., ...)
+await storage.put(key, data, content_type=None) / .get(key) /
+# .stream(key) / .delete(key) / .exists(key) / .info(key) /
+# .list(prefix) / .presign_get(key, expires_in=3600) /
+# .presign_put(key, expires_in=3600, content_type=None)
+
+# darter.tenancy / audit / flags / admin
+app.add_middleware(TenantMiddleware(tenants, *, strategies=("header",),
+                   header="x-tenant-id", base_domain=None,
+                   path_prefix=None, jwt_claim=None, jwt_verifier=None,
+                   base_config=None, default_tenant=None,
+                   on_unknown="reject", on_missing=..., ...))
+current_tenant() / current_tenant_id() / tenant_config() /
+require_tenant(allowed=None)   # contextvar-backed, per request
+audit = AuditLog(sinks, *, fail_closed=False)
+app.add_middleware(AuditMiddleware(audit, *, methods=..., ...))
+audit.record(*, actor, action, resource, outcome='success', ...)
+audit.query(actor=..., tenant_id=..., outcome=..., limit=100)
+# sinks: MemorySink(maxlen=...), JsonlSink(path, max_bytes=...),
+# CallbackSink(fn); redact(value) masks secrets (used by admin too)
+flags = Flags(definitions, *, env_prefix="DARTER_FLAG_", environ=None,
+              source=None, unknown_default=False, max_flags=...)
+flags.is_enabled(name, tenant=None, user=None) / .guard(name) /
+# .kill()/.unkill()/.reload()/.snapshot()/.metrics()
+app.mount_admin(path="/admin", *, token=None, providers=None, ...)
+# deny-by-default: no/wrong token -> 404; token via Authorization:
+# Bearer or X-Admin-Token only. request.state["route_path"] holds
+# the route pattern (set before outer middleware, HTTP + websockets).
+```
+
 ## Absences
 
 Deliberate or not-yet-built — do not code against these:
@@ -1301,17 +1453,20 @@ Deliberate or not-yet-built — do not code against these:
   security schemes only).
 - Body validation covers model params only; untyped handlers still do
   `await request.json()` + their own checks.
-- No user/session system: security schemes document auth and
-  `api_key_dependency`/`bearer_dependency` enforce a credential, but
-  password hashing, JWT verification, OAuth flows and session storage
-  are application code (plug in via the `verify` callable).
+- No user database or password hashing, and darter does not run the
+  OAuth login flow for your app: `darter.auth` verifies JWTs/API keys/
+  sessions your IdP or app issued (Swagger Authorize does run the
+  PKCE redirect for docs). Session cookies are stateless signed
+  cookies, not a server-side session store.
 - No `app.url_for` (use `app.router.url_for`), no `APIRouter`-style route
   grouping/includes.
 - No `{id:int}` converters (only final-segment `{name:path}` catch-all),
   optional segments, or regex routes.
 - No form parameter injection; no multi-value query params.
-- Rate limiting is per-worker in-memory (no shared-store/global limit);
-  background tasks are in-process, not a durable queue; templates render
+- Rate limiting/idempotency/cache are per-worker in-memory (no
+  shared-store/global limit unless you pass a shared `store=`);
+  `app.spawn`/`BackgroundTasks` are in-process — durable work is
+  `darter.jobs` (single-host SQLite, not cross-host); templates render
   synchronously (no async rendering or template reload).
 - No websocket subprotocol selection, reject-before-accept, or `ping()` on
   the handler facade (`WsFacade`); no config value coercion; no

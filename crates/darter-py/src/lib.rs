@@ -840,8 +840,223 @@ fn http_date() -> String {
     http1::http_date()
 }
 
+// ---------------------------------------------------------------------------
+// Kernel primitives (darter.kernel): sharded token bucket, idempotency
+// store, LRU cache. Per-process state; see darter-core::kernel docs.
+// ---------------------------------------------------------------------------
+
+use darter_core::kernel::{
+    BeginOutcome, CacheLookup, IdempotencyStore, LruCache, StoredResponse, TokenBucketLimiter,
+};
+
+fn elapsed(base: std::time::Instant) -> f64 {
+    base.elapsed().as_secs_f64()
+}
+
+#[pyclass]
+pub struct KernelRateLimiter {
+    inner: TokenBucketLimiter,
+    base: std::time::Instant,
+}
+
+#[pymethods]
+impl KernelRateLimiter {
+    #[new]
+    #[pyo3(signature = (capacity, refill_per_sec, max_keys=10_000, shards=16))]
+    fn new(capacity: f64, refill_per_sec: f64, max_keys: usize, shards: usize) -> PyResult<Self> {
+        if capacity < 1.0 || refill_per_sec <= 0.0 {
+            return Err(PyValueError::new_err(
+                "capacity >= 1 and refill_per_sec > 0 required",
+            ));
+        }
+        Ok(KernelRateLimiter {
+            inner: TokenBucketLimiter::new(capacity, refill_per_sec, max_keys, shards),
+            base: std::time::Instant::now(),
+        })
+    }
+
+    /// (allowed, remaining, retry_after, reset_after)
+    #[pyo3(signature = (key, cost=1.0))]
+    fn try_acquire(&self, key: &str, cost: f64) -> (bool, u64, f64, f64) {
+        let d = self.inner.try_acquire_at(key, cost, elapsed(self.base));
+        (d.allowed, d.remaining, d.retry_after, d.reset_after)
+    }
+
+    fn metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let m = self.inner.metrics();
+        let dict = PyDict::new(py);
+        dict.set_item("allowed", m.allowed)?;
+        dict.set_item("rejected", m.rejected)?;
+        dict.set_item("evicted", m.evicted)?;
+        dict.set_item("keys", m.keys)?;
+        Ok(dict)
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+#[pyclass]
+pub struct KernelIdempotencyStore {
+    inner: IdempotencyStore,
+    base: std::time::Instant,
+}
+
+#[pymethods]
+impl KernelIdempotencyStore {
+    #[new]
+    #[pyo3(signature = (ttl=86_400.0, in_flight_ttl=60.0, max_entries=10_000, max_body_bytes=1_048_576))]
+    fn new(
+        ttl: f64,
+        in_flight_ttl: f64,
+        max_entries: usize,
+        max_body_bytes: usize,
+    ) -> PyResult<Self> {
+        if ttl <= 0.0 || in_flight_ttl <= 0.0 || max_entries < 1 {
+            return Err(PyValueError::new_err(
+                "ttl/in_flight_ttl > 0 and max_entries >= 1 required",
+            ));
+        }
+        Ok(KernelIdempotencyStore {
+            inner: IdempotencyStore::new(ttl, in_flight_ttl, max_entries, max_body_bytes),
+            base: std::time::Instant::now(),
+        })
+    }
+
+    /// ("leader"|"in_flight"|"mismatch", None) or
+    /// ("replay", (status, headers, body))
+    #[allow(clippy::type_complexity)]
+    fn begin<'py>(
+        &self,
+        py: Python<'py>,
+        key: &str,
+        fingerprint: &str,
+    ) -> PyResult<(String, Option<(u16, Vec<(String, String)>, Bound<'py, PyBytes>)>)> {
+        Ok(match self.inner.begin_at(key, fingerprint, elapsed(self.base)) {
+            BeginOutcome::Leader => ("leader".into(), None),
+            BeginOutcome::InFlight => ("in_flight".into(), None),
+            BeginOutcome::Mismatch => ("mismatch".into(), None),
+            BeginOutcome::Replay(stored) => (
+                "replay".into(),
+                Some((stored.status, stored.headers, PyBytes::new(py, &stored.body))),
+            ),
+        })
+    }
+
+    #[pyo3(signature = (key, fingerprint, status, headers, body))]
+    fn complete(
+        &self,
+        key: &str,
+        fingerprint: &str,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    ) -> bool {
+        self.inner.complete_at(
+            key,
+            fingerprint,
+            StoredResponse {
+                status,
+                headers,
+                body,
+            },
+            elapsed(self.base),
+        )
+    }
+
+    fn abort(&self, key: &str, fingerprint: &str) {
+        self.inner.abort(key, fingerprint);
+    }
+
+    fn metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let m = self.inner.metrics();
+        let dict = PyDict::new(py);
+        dict.set_item("leader", m.leader)?;
+        dict.set_item("replayed", m.replayed)?;
+        dict.set_item("in_flight", m.in_flight)?;
+        dict.set_item("mismatch", m.mismatch)?;
+        dict.set_item("stored", m.stored)?;
+        dict.set_item("not_stored", m.not_stored)?;
+        dict.set_item("expired", m.expired)?;
+        dict.set_item("evicted", m.evicted)?;
+        dict.set_item("entries", m.entries)?;
+        Ok(dict)
+    }
+}
+
+#[pyclass]
+pub struct KernelCache {
+    inner: LruCache<Vec<u8>>,
+    base: std::time::Instant,
+}
+
+#[pymethods]
+impl KernelCache {
+    #[new]
+    #[pyo3(signature = (max_entries=1024))]
+    fn new(max_entries: usize) -> PyResult<Self> {
+        if max_entries < 1 {
+            return Err(PyValueError::new_err("max_entries >= 1 required"));
+        }
+        Ok(KernelCache {
+            inner: LruCache::new(max_entries),
+            base: std::time::Instant::now(),
+        })
+    }
+
+    /// ("fresh", value, age, remaining) | ("stale", value, age, 0.0) |
+    /// ("miss", None, 0.0, 0.0)
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &str,
+    ) -> (String, Option<Bound<'py, PyBytes>>, f64, f64) {
+        match self.inner.get_at(key, elapsed(self.base)) {
+            CacheLookup::Fresh {
+                value,
+                age,
+                remaining,
+            } => ("fresh".into(), Some(PyBytes::new(py, &value)), age, remaining),
+            CacheLookup::Stale { value, age } => {
+                ("stale".into(), Some(PyBytes::new(py, &value)), age, 0.0)
+            }
+            CacheLookup::Miss => ("miss".into(), None, 0.0, 0.0),
+        }
+    }
+
+    #[pyo3(signature = (key, value, ttl, swr=0.0))]
+    fn put(&self, key: &str, value: Vec<u8>, ttl: f64, swr: f64) {
+        self.inner.put_at(key, value, ttl, swr, elapsed(self.base));
+    }
+
+    fn invalidate(&self, key: &str) -> bool {
+        self.inner.invalidate(key)
+    }
+
+    fn clear(&self) {
+        self.inner.clear();
+    }
+
+    fn metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let m = self.inner.metrics();
+        let dict = PyDict::new(py);
+        dict.set_item("hits", m.hits)?;
+        dict.set_item("stale_hits", m.stale_hits)?;
+        dict.set_item("misses", m.misses)?;
+        dict.set_item("puts", m.puts)?;
+        dict.set_item("evicted", m.evicted)?;
+        dict.set_item("expired", m.expired)?;
+        dict.set_item("entries", m.entries)?;
+        Ok(dict)
+    }
+}
+
 #[pymodule]
 fn _core(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<KernelRateLimiter>()?;
+    module.add_class::<KernelIdempotencyStore>()?;
+    module.add_class::<KernelCache>()?;
     module.add_class::<CoreServer>()?;
     module.add_class::<PyRequest>()?;
     module.add_class::<PyResponse>()?;

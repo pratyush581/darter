@@ -239,6 +239,51 @@ app.run("127.0.0.1", 8000)            # blocking; workers=N for SO_REUSEPORT pro
   DARTER_ENV/secrets, stdout JSON CloudWatch, arm64 wheel unverified
   until first release). Examples: examples/chat|crud_sqlite|
   upload_service (README+smoke_test.py each).
+- Phase 5 building blocks (main names top-level + submodule; tutorials
+  docs/tutorial/auth.md, rate-limit-idempotency-cache.md,
+  pagination-jobs-webhooks-storage.md, tenancy-audit-flags-admin.md):
+  Auth: OAuth2Config(issuer, audience=, scopes=, client_id=) +
+  JWTVerifier(config|issuer/audience/jwks/hs256_secret, leeway=60,
+  required_scopes=()); app.add_security_scheme("oauth2",
+  oauth.security_scheme(verifier)); route security=[{"oauth2":
+  ["read"]}] -> scopes checked (401 bad/missing, 403 missing scope,
+  503 JWKS down); identity User in request.state["auth"].
+  RS256/ES256 need darter[auth] (cryptography); HS256/sessions/API
+  keys stdlib. Swagger /docs: initOAuth PKCE + oauth2RedirectUrl,
+  darter serves <docs>/oauth2-redirect (register <origin><docs>/
+  oauth2-redirect with IdP); App(oauth=oauth) also works.
+  ApiKeyStore().generate/add/verify(key, scopes=())/dependency();
+  SessionAuth(secrets, secure=True).issue/require/verify_csrf/
+  dependency(csrf=); MultiHeaderAuth; require_scopes(*s) Depends guard.
+  Kernel (Rust stores + Python fallback, kernel_backend();
+  PER-WORKER: effective limit N x at workers=N, idempotency/cache
+  per-worker, shared store= for global): TokenBucketMiddleware(limit,
+  window=60, key=ip_key()) 429+Retry-After; IdempotencyMiddleware
+  (ttl=86400, header="idempotency-key", required=False) replay;
+  @cache(ttl=60, swr=0, max_entries=1024) single-flight. Key fns
+  ip_key/header_key/api_key_key/tenant_key/user_key/composite_key.
+  Data: page(items, cursor=, limit=, key=, codec=)/sqlite_page(conn,
+  table=, order_by=) signed keyset cursors -> Page(items, next_cursor,
+  has_next); JobQueue(path) durable SINGLE-HOST SQLite (enqueue(name,
+  payload, delay=, priority=, max_attempts=3, idempotency_key=) -> id;
+  JobWorker(queue).handler(name)/run_forever/run_once; at-least-once,
+  leases/backoff/dead_letters); WebhookDispatcher().deliver(url, *,
+  event, payload, secret) HMAC+retries+DLQ, darter.webhooks.verify
+  receiver-side on raw body; LocalStorage(root)/S3Storage(bucket,
+  region=, access_key=, secret_key=) put/get/stream/delete/list/
+  presign_get/presign_put (S3 put single-part BUFFERED, no multipart).
+  Platform: TenantMiddleware(tenants, strategies=("header",)) +
+  current_tenant()/tenant_config()/require_tenant(); AuditLog(sinks)
+  + AuditMiddleware (redaction, Memory/Jsonl/Callback sinks,
+  per-process); Flags(defs, env_prefix="DARTER_FLAG_").is_enabled
+  (name, tenant=, user=)/guard/kill/reload (deterministic %-rollout,
+  per-process); app.mount_admin("/admin", token=|DARTER_ADMIN_TOKEN)
+  DENY-BY-DEFAULT (no/wrong token -> 404, header token only).
+  request.state["route_path"] = route pattern, set before outer
+  middleware (HTTP+WS). Kernel overhead in-process
+  (benchmarks/kernel_overhead.py): rate try_acquire 1.78us Rust vs
+  4.26us Python; idempotency replay 0.59 vs 0.98us; HS256 verify
+  34.4us, auth middleware 37.4us.
 
 ## Anti-patterns / traps
 
@@ -250,9 +295,13 @@ app.run("127.0.0.1", 8000)            # blocking; workers=N for SO_REUSEPORT pro
   security schemes, problem details, Header()/Cookie() injection, DI
   nesting/teardown, lifespan/on_shutdown, CLI, background tasks,
   static_files/{name:path}, request-id/gzip/rate-limit, templates,
-  cookie set/delete, auth helpers exist; NO app.url_for, APIRouter,
-  {id:int} converters, multi-value query, TLS/HTTP2, durable queue/
-  sessions, shared-store rate limit. Never allow_origins=["*"] with
+  cookie set/delete, auth helpers exist; Phase 5: JWT/OAuth2/API-key/
+  session auth, kernel rate-limit/idempotency/cache (per-worker),
+  cursor pagination, durable SQLite jobs (single-host), webhooks,
+  local/S3 storage, tenancy/audit/flags/admin; NO app.url_for,
+  APIRouter, {id:int} converters, multi-value query, TLS/HTTP2,
+  durable/cross-worker sessions, shared-store rate limit, cross-host
+  job queue. Never allow_origins=["*"] with
   allow_credentials=True.
 - Docker: examples/Dockerfile + compose, docs/docker.md. Trust files:
   SECURITY.md (private reports), CONTRIBUTING.md, CODE_OF_CONDUCT.md,
@@ -261,8 +310,10 @@ app.run("127.0.0.1", 8000)            # blocking; workers=N for SO_REUSEPORT pro
   json.JSONDecodeError. `request.body` is a sync property, not awaitable.
 - `resp.stream(...)` fails (instance attr shadows classmethod);
   use `Response.stream(...)`.
-- Assuming sessions/rooms/DI/scheduler span workers or survive deploys:
-  per-process memory only. Scheduled job runs once per worker.
+- Assuming sessions/rooms/DI/scheduler/kernel stores/API keys/flags/
+  audit span workers or survive deploys: per-process memory only
+  (darter.jobs SQLite is the durable exception, single-host).
+  Scheduled job runs once per worker.
 - Quoting scale (Phase 4, 2026-12-23, 4-core VM, Python 3.12, 50
   keep-alive conns, 10s x3 repeats, workers=1, 0 errors, same-box client,
   access log off): hello darter 23.5-25.0k rps p99 15.7-16.1ms vs

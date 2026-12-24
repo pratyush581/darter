@@ -538,6 +538,7 @@ class App:
         health_routes: bool = True,
         idle_timeout: float = 65.0,
         security: Any = None,
+        oauth: Any = None,
         prefix: str = "",
         root_path: str | None = None,
     ) -> None:
@@ -607,6 +608,12 @@ class App:
         first and no 502 race occurs.
         security: global security requirement spec (see
         add_security_scheme); per-route security= overrides it.
+        oauth: a darter.auth.OAuth2Config for the Swagger page —
+        enables PKCE (initOAuth) and the oauth2-redirect page so the
+        Authorize button runs the real redirect flow. Usually
+        unnecessary: a scheme built via OAuth2Config.security_scheme()
+        carries its config and is picked up automatically; pass
+        oauth= when the scheme was declared separately.
         prefix (alias root_path): mount every route — user, static,
         health/readiness, websocket, SSE, /openapi.json, /docs,
         /redoc — under this path prefix, e.g. App(prefix="/custom")
@@ -683,6 +690,7 @@ class App:
         self.idle_timeout = idle_timeout
         self._security_schemes: dict[str, SecurityScheme] = {}
         self._global_security = security
+        self.oauth = oauth
         self._readiness_checks: list[tuple[str, Callable[..., Any], float]] = []
         self._shutdown_hooks: list[Callable[..., Any]] = []
         self._shutting_down = False
@@ -1088,6 +1096,15 @@ class App:
         self._security_schemes[name] = scheme
         return scheme
 
+    def mount_admin(self, path: str = "/admin", **kwargs: Any) -> Any:
+        """Mount the read-only admin page (darter.admin): HTML/JSON
+        snapshot of routes/workers/shedder + your providers=.
+        Deny-by-default: no token (token= or DARTER_ADMIN_TOKEN env)
+        means every request 404s. Returns the handler."""
+        from .admin import mount_admin
+
+        return mount_admin(self, path=path, **kwargs)
+
     def add_readiness_check(self, name: str, check: Callable[..., Any],
                             *, timeout: float = 2.0) -> Callable[..., Any]:
         """Register a /readyz check: sync/async callable returning
@@ -1340,6 +1357,9 @@ class App:
                                 method=request.method, path=request.path)
 
     async def _dispatch_http(self, request: Request, route: Route) -> Response:
+        # Route pattern (not the concrete path) for outer middleware,
+        # audit logs and metrics: request.state["route_path"].
+        request.state["route_path"] = route.path
         if not self._outer_middleware:
             return await self._dispatch_http_core(request, route)
 
@@ -1498,13 +1518,13 @@ class App:
     async def _enforce_security(self, request: Request, route: Route) -> None:
         spec = route.security if route.security is not None \
             else self._global_security
-        for name, _scopes in normalize_security(spec):
+        for name, scopes in normalize_security(spec):
             scheme = self._security_schemes.get(name)
             if scheme is None:
                 raise RuntimeError(
                     f"route {route.method} {route.path} requires unknown "
                     f"security scheme {name!r}; call add_security_scheme")
-            await scheme.enforce(request, name)
+            await scheme.enforce(request, name, scopes)
 
     async def _map_error(self, request: Request, bound: Logger | None,
                          exc: BaseException) -> Response:
@@ -1711,6 +1731,7 @@ class App:
     # -- websocket (python engine) ------------------------------------------
     async def _dispatch_ws(self, request: Request, route: Route,
                            reader: Any, writer: Any) -> None:
+        request.state["route_path"] = route.path
         try:
             await self._enforce_security(request, route)
         except HTTPError as exc:
@@ -1804,16 +1825,38 @@ class App:
         if not self.docs_enabled or self._openapi_installed:
             return
         self._openapi_installed = True
-        from .openapi import redoc_html, swagger_html
+        from .openapi import oauth2_redirect_html, redoc_html, swagger_html
 
         existing = {route.path for route in self.router.routes}
         schema_url = self._prefixed(self.openapi_path)
         if schema_url not in existing:
             self.static_route(self.openapi_path, self.openapi_schema())
+        # OAuth2 Authorize redirect: PKCE config from App(oauth=...) or
+        # from a scheme built by OAuth2Config.security_scheme(); the
+        # redirect page is served whenever an oauth2 scheme exists so
+        # the flow can complete (register <origin><docs>/oauth2-redirect
+        # with the provider).
+        oauth = self.oauth
+        has_oauth2 = oauth is not None
+        for scheme in self._security_schemes.values():
+            if scheme.kind == "oauth2":
+                has_oauth2 = True
+                if oauth is None:
+                    oauth = scheme.oauth_config
+        redirect_path = None
+        if has_oauth2 and self.docs_path:
+            redirect_path = self.docs_path.rstrip("/") + "/oauth2-redirect"
+            if self._prefixed(redirect_path) not in existing:
+                self.static_route(
+                    redirect_path, oauth2_redirect_html(),
+                    content_type="text/html; charset=utf-8")
         if self._prefixed(self.docs_path) not in existing:
             self.static_route(
                 self.docs_path,
-                swagger_html(schema_url, self.title),
+                swagger_html(
+                    schema_url, self.title, oauth=oauth,
+                    oauth_redirect_path=(self._prefixed(redirect_path)
+                                         if redirect_path else None)),
                 content_type="text/html; charset=utf-8")
         if self.redoc_path and self._prefixed(self.redoc_path) not in existing:
             self.static_route(
@@ -2445,6 +2488,7 @@ class App:
             with contextlib.suppress(Exception):
                 await py_ws.close(1000, "no such websocket route")
             return
+        request.state["route_path"] = route.path
         try:
             await self._enforce_security(request, route)
         except Exception as exc:  # noqa: BLE001 - ws auth boundary

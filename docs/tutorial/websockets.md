@@ -179,7 +179,7 @@ sequenceDiagram
     H->>C: gate frame: type=gate, name=approve_plan, id=seq, data=plan, timeout=120
     Note over H: handler suspended at await ws.gate(...)
     C->>H: gate_response: name=approve_plan, id=seq, value=approve
-    Note over H: resumes; answer == "approve"
+    Note over H: resumes with the answer
 ```
 
 The exact wire format (JSON text frames, both engines):
@@ -271,9 +271,9 @@ sequenceDiagram
     participant H as Handler
     C->>H: connect /ws/s1
     H->>C: seq 1, 2, 3 (each appended to app.sessions first)
-    Note over C,H: connection drops; client cursor = 3
+    Note over C,H: connection drops, client cursor is 3
     H->>H: seq 4, 5 appended while client is away
-    C->>H: reconnect /ws/s1?after=3
+    C->>H: reconnect with after=3
     H->>C: replay seq 4, 5, then live events
 ```
 
