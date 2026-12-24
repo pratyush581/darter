@@ -185,21 +185,47 @@ Debian-based images (`python:3.12-slim`) get the Rust core.
 ## Quickstart (verified — this exact code is executed in the test suite)
 
 ```python
+from dataclasses import dataclass
+
 import darter
 
 app = darter.App()
 app.health_route()  # GET /healthz, served by the Rust fast path
 
+
+@dataclass
+class CreateUser:              # payload class — validated, 422 on bad input
+    name: str
+    age: int
+
+
+@dataclass
+class UserOut:                 # response class — serialized + documented
+    id: int
+    name: str
+
+
+@app.post("/users")
+async def create_user(payload: CreateUser) -> UserOut:
+    return UserOut(id=1, name=payload.name)
+
+
 @app.get("/users/{user_id}")
-async def get_user(user_id: int, limit: int = 10):
-    return {"user_id": user_id, "limit": limit}
+async def get_user(user_id: int, limit: int = 10) -> UserOut:
+    return UserOut(id=user_id, name="Ada")
+
 
 app.run("127.0.0.1", 8000)  # workers=4 for SO_REUSEPORT worker processes
 ```
 
+Payload/response classes: `dataclass` / `TypedDict` / pydantic / msgspec
+`Struct` (fastest). The type hint is the schema — validation, OpenAPI and
+serialization included.
+
 ```bash
 uv run app.py            # or: poetry run python app.py / python app.py
-curl localhost:8000/users/42?limit=5   # {"user_id": 42, "limit": 5}
+curl localhost:8000/users/42?limit=5   # {"id": 42, "name": "Ada"}
+curl -X POST localhost:8000/users -d '{"name":"Ada","age":36}'  # {"id":1,"name":"Ada"}
 curl localhost:8000/healthz            # {"status": "ok"}
 curl localhost:8000/docs               # Swagger UI (OpenAPI 3.1 at /openapi.json)
 ```
@@ -207,7 +233,8 @@ curl localhost:8000/docs               # Swagger UI (OpenAPI 3.1 at /openapi.jso
 > **What this means:** `{user_id}` in the path becomes the `user_id`
 > argument, converted to `int` because you annotated it. `limit` comes from
 > the query string, defaulting to 10. Returning a `dict` sends JSON.
-> That's the whole model — no request/response classes to subclass.
+> That's the whole model — typed payload/response classes, no plumbing.
+> Raw `request` is available for advanced cases (headers, streaming).
 
 Test it without a server process:
 
@@ -216,7 +243,7 @@ from darter.testing import TestClient
 
 with TestClient(app) as client:
     assert client.get("/users/42", params={"limit": 5}).json() == {
-        "user_id": 42, "limit": 5}
+        "id": 42, "name": "Ada"}
 ```
 
 ## Why Darter?

@@ -96,38 +96,65 @@ ship with both.
 === "Write it"
 
     ```python
+    from dataclasses import dataclass
+
     import darter
 
     app = darter.App()
     app.health_route()  # GET /healthz, served by the Rust fast path
 
-    @app.get("/users/{user_id}")
-    async def get_user(user_id: int, limit: int = 10):
-        return {"user_id": user_id, "limit": limit}
 
-    @app.post("/echo")
-    async def echo(request):
-        return {"got": await request.json()}
+    @dataclass
+    class CreateUser:          # payload class — validated, 422 on bad input
+        name: str
+        age: int
+
+
+    @dataclass
+    class UserOut:             # response class — serialized + documented
+        id: int
+        name: str
+
+
+    @app.post("/users")
+    async def create_user(payload: CreateUser) -> UserOut:
+        return UserOut(id=1, name=payload.name)
+
+
+    @app.get("/users/{user_id}")
+    async def get_user(user_id: int, limit: int = 10) -> UserOut:
+        return UserOut(id=user_id, name="Ada")
+
 
     app.run("127.0.0.1", 8000)
     ```
+
+    Payload/response classes can be `dataclass`, `TypedDict`, pydantic
+    models, or msgspec `Struct` (fastest). The class *is* the schema:
+    validation, OpenAPI `requestBody`/response, and serialization all
+    come from the type hint — like FastAPI's `response_model`, without
+    the extra argument.
 
 === "Run it"
 
     ```bash
     uv run app.py            # or: poetry run python app.py / python app.py
     curl localhost:8000/users/42?limit=5
-    # {"user_id": 42, "limit": 5}
-    curl -X POST localhost:8000/echo -d '{"hi": 1}'
-    # {"got": {"hi": 1}}
+    # {"id": 42, "name": "Ada"}
+    curl -X POST localhost:8000/users -d '{"name": "Ada", "age": 36}'
+    # {"id": 1, "name": "Ada"}
+    curl -X POST localhost:8000/users -d '{"name": "Ada"}'
+    # 422 — age is required, handler never runs
     curl localhost:8000/healthz
     # {"status": "ok"}
     curl localhost:8000/docs        # Swagger UI; schema at /openapi.json
     ```
 
 That's the whole model: `{user_id}` in the path becomes the argument,
-converted by its type hint; `limit` comes from the query string; returning
-a `dict` sends JSON. No classes to subclass, no request/response plumbing.
+converted by its type hint; `limit` comes from the query string; a typed
+payload class is validated for you; returning a response class (or a
+`dict`) sends JSON. Raw `request` exists for advanced cases — headers,
+cookies, streaming — see [Routes](tutorial/routes.md#advanced-the-raw-request).
 
 ## How do I…?
 
