@@ -1,0 +1,769 @@
+# Darter — full agent reference (llms-full.txt)
+
+Single-file reference for coding agents. Ingest whole; do not invent APIs
+beyond what is written here. Darter 0.1.0 (alpha), Python >= 3.10.
+Site: https://pratyush581.github.io/darter/
+API reference: https://pratyush581.github.io/darter/api/
+FAQ & migration: https://pratyush581.github.io/darter/faq/
+Honest status: https://pratyush581.github.io/darter/status/
+Short version: https://pratyush581.github.io/darter/llms.txt
+
+## What darter is
+
+A small async Python web framework with FastAPI/Litestar ergonomics, a
+Rust core (`darter._core`, PyO3/maturin, one abi3 wheel per platform:
+HTTP/1.1 server, hash+trie router with route-id dispatch, websocket
+framing, SSE formatting, multipart parsing, static fast-path routes,
+SO_REUSEPORT workers), and a pure-Python fallback engine that is the
+reference implementation. Same Python API on both engines.
+`app.run()` uses Rust when the wheel is importable, else Python;
+`await app.serve(...)` is always Python. `app.has_rust_core()` reports
+wheel presence. First-class: websockets (pause/unpause flow control,
+rooms, resume), SSE (typed events, ids, retry, keepalive, resume),
+uploads/downloads (declarative limits, Range). Built for an agentic chat
+app: long-lived sessions, streamed LLM tokens, event-sourced resume
+after drops, tiered load shedding.
+
+Install from a checkout: `pip install -e '.[yaml,dev]'`; optional Rust
+wheel: `maturin build -m crates/darter-py/Cargo.toml`. Tests:
+`python -m pytest -q` (not bare pytest). Lint: `ruff check darter tests`;
+types: `mypy darter`; Rust: `cargo test --workspace --all-targets`,
+`cargo clippy --workspace --all-targets -- -D warnings`; docs:
+`mkdocs build --strict`. No runtime dependencies on Python >= 3.11;
+`tomli` on 3.10; YAML config needs the `yaml` extra (PyYAML).
+
+## Imports
+
+Top-level (`darter.__all__`, 24 names; `__version__ = "0.1.0"`):
+App, DI, Depends, Request, Response, SSEEvent, sse_response, send_file,
+parse_size, validate_type, load_config, apply_env_overrides, validate,
+ConfigError, ProviderError, HTTPError, BadRequest, Unauthorized,
+Forbidden, NotFound, MethodNotAllowed, PayloadTooLarge,
+UnsupportedMediaType, ServiceUnavailable.
+
+NOT top-level (import from submodules):
+- darter.runtime: retry, CircuitBreaker, Upstream, run_blocking,
+  Scheduler, Shedder
+- darter.sessions: SessionStore, SessionEvent
+- darter.logs: Logger, LEVELS, Level, AccessLogSetting,
+  normalize_access_log, access_log_from_env, level_from_env
+- darter.http: Headers, HTTPServer, parse_cookies, MAX_LINE=16384,
+  MAX_HEADERS=128, DEFAULT_MAX_BODY=1048576, REASONS
+- darter.router: Router, Route, convert_param
+- darter.files: MultipartParser, UploadGuard, guess_type
+- darter.di: Providers, param_is_injected
+- darter.config: Node
+- darter.websocket: WebSocket, Rooms, websocket_accept_key, Message,
+  GUID, OP_CONT=0, OP_TEXT=1, OP_BINARY=2, OP_CLOSE=8, OP_PING=9,
+  OP_PONG=10, NORMAL_CLOSE=1000, GOING_AWAY=1001, PROTOCOL_ERROR=1002,
+  UNSUPPORTED_DATA=1003, MESSAGE_TOO_BIG=1009
+- darter.errors: HTTPException, RequestTimeout, error_response,
+  default_error_handler, ErrorHandlerRegistry
+- darter.app: WsFacade (what websocket handlers receive)
+- darter.sse: SSEValue = SSEEvent | str | dict
+
+## App
+
+```python
+class App:
+    def __init__(self, config: str | dict | None = None,
+                 config_schema: Any = None, *,
+                 max_body: int = DEFAULT_MAX_BODY,   # 1*1024*1024
+                 log_level: str | None = None,
+                 access_log: bool | float | str | None = None,
+                 log_sink: Callable[[dict[str, Any]], None] | None = None,
+                 debug: bool = False) -> None
+    def run(self, host: str = "127.0.0.1", port: int = 8000,
+            workers: int = 1) -> None            # blocking; workers NOT kw-only
+    async def serve(self, host: str = "127.0.0.1", port: int = 8000, *,
+                    reuse_port: bool = False) -> Any   # asyncio.Server
+    def has_rust_core(self) -> bool
+    def on_start(self, handler: Callable[..., Any]) -> Callable[..., Any]
+    async def dispatch(self, request: Request, route: Route,
+                       reader: Any = None, writer: Any = None) -> Response | None
+    def translate_error(self, exc: BaseException) -> Response
+    async def translate_error_async(self, exc: BaseException) -> Response
+```
+
+- config: path (.yaml/.yml/.toml/.json) or dict; env overrides either
+  way; bad type -> TypeError; result on app.config (None if not given).
+- max_body: buffered-body cap; route max_size can raise it.
+- log_level: "debug"|"info"|"warning"|"error" (unknown -> info).
+  DARTER_LOG_LEVEL env beats the argument; config log_level applies
+  after, only when argument is None, overwriting env.
+- debug=True: unhandled exceptions re-raise instead of 500 (also config
+  `debug: true`).
+- run(): Rust if wheel importable else Python; workers<1 -> ValueError;
+  workers>1 = SO_REUSEPORT processes, shared-nothing.
+- serve(): ALWAYS Python engine; runs on_start, starts scheduler,
+  returns asyncio.Server; caller closes it. Tests: serve("127.0.0.1", 0).
+- on_start: decorator, sync/async zero-arg. NO on_shutdown/lifespan.
+- dispatch: internal/test seam; static -> prebuilt Response, websocket
+  -> None, else HTTP Response.
+- translate_error (sync) cannot run async custom handlers (default
+  mapping used); both re-raise exc if unmatched and not HTTPError.
+- Attributes: router, providers, error_handlers, logger, shedder,
+  sessions, scheduler, max_body, debug, config, access_log, rooms
+  (Rooms after Python serve(); None before and always None on Rust).
+
+## Routing
+
+```python
+def route(self, path: str, methods: Sequence[str] = ("GET",), **opts) -> decorator
+def get/post/put/patch/delete/head/options(self, path: str, **opts) -> decorator
+def websocket(self, path: str, **opts) -> decorator
+def sse(self, path: str, **opts) -> decorator   # GET only; retry/keepalive opts
+```
+
+- Decorators return handler unchanged; sync or async handlers.
+- methods: sequence of strings, upper-cased, HTTP-token validated
+  (ValueError); custom methods OK: methods=("PURGE",). Bare string
+  methods="GET" iterates characters — never do that.
+- Path must start with "/". Segments: literals or whole-segment {name}
+  ([a-zA-Z_][a-zA-Z0-9_]*). NO {id:int} converters, wildcards/catch-all,
+  optional segments, regex. Param never matches empty segment. Literal
+  beats param; trie backtracks.
+- Route opts (unknown -> TypeError): stream_body: bool=False,
+  max_size: str|int|None=None (parse_size), types: list[str]|None=None
+  (allowed_types= also works), name: str|None=None.
+- HEAD falls back to GET (body suppressed); explicit head wins.
+  Unregistered OPTIONS on known path -> auto 200 + Allow. Unknown path
+  404; wrong method 405 + Allow. 404/405/auto-OPTIONS produced before
+  dispatch: middleware does not run (@app.error mapping applies on
+  Python engine; see status page for engine differences).
+- Named routes: @app.get("/users/{id}", name="user");
+  app.router.url_for(name, **params) -> str (KeyError unknown).
+  NO app.url_for.
+- Rust engine: route-id dispatch; Python never re-routes (no double
+  routing). Do not reintroduce a second routing pass.
+
+Handler parameters, resolution order: path capture -> Request injection
+-> DI marker -> provider-by-type -> query -> Python default -> 400
+"missing parameter: x". *args/**kwargs get nothing.
+- Path/query conversion by annotation int/float/bool/str (string
+  annotations and Optional[X]/X|None work); bool accepts
+  true/1/yes/on/false/0/no/off; bad conversion -> 400; other annotation
+  -> raw string. Query type: annotation else type(default) else str.
+  request.query dict[str,str], last wins, blanks kept; NO multi-value.
+- Request injection: param annotated Request (or "Request"/subclass)
+  any name, or unannotated param named `request`.
+- NO header/cookie/body/form parameter injection; NO body-model
+  validation. Read request.header()/cookies/json() yourself.
+
+Return coercion (handlers, middleware, error handlers):
+Response as-is; dict/list -> JSON 200; str -> text/plain 200;
+bytes/bytearray -> octet-stream 200; None -> 204; (status, payload)
+tuple -> payload coerced, status overridden; async generator/iterable
+-> streamed text/event-stream; anything else -> text/plain str(value)
+(includes un-awaited coroutines — a classic silent bug).
+
+Router internals (darter.router):
+```python
+class Router:
+    def add(self, path, method, handler, *, websocket=False,
+            stream_body=False, max_size=None, allowed_types=None,
+            name=None, static=None) -> Route
+    def url_for(self, name: str, **params: Any) -> str
+    def resolve(self, method, path) -> tuple[Route|None, dict|None, list[str]]
+@dataclass class Route:
+    path; method; handler; id=-1; static=None; websocket=False
+    stream_body=False; max_size=None; allowed_types=None; name=None
+    params=[]; segments=[]; call_plan=None
+    def matches(self, path, parts=None) -> dict[str, str] | None
+def convert_param(value: str, annotation: Any) -> Any
+```
+
+Static fast path:
+```python
+def static_route(self, path, value, *, method="GET", status=200,
+                 headers=None, content_type=None) -> Route
+def static(self, path, *, method="GET", status=200) -> decorator
+def health_route(self, path="/healthz") -> Route   # {"status": "ok"}
+```
+Value coerced once at registration; stream values ValueError. Prebuilt
+bytes: handler/middleware/DI/access-log never run; Rust serves without
+crossing into Python. {param} segments matched, values ignored.
+@app.static fn runs once at registration, must be sync (async ->
+TypeError), no headers/content_type opts. HEAD on static GET works.
+
+Middleware:
+```python
+def middleware(self, handler) -> handler   # @app.middleware, bare only
+# mw(request, next_call) sync/async; next_call zero-arg awaitable
+```
+First registered outermost; return coerced; may short-circuit. Only
+dispatched HTTP routes: not websockets, static, 404/405/auto-OPTIONS.
+NO built-in middleware: no CORS/auth/gzip/session.
+
+## Request
+
+```python
+class Request:  # darter.http, top-level
+    def __init__(self, method, target, version, headers: Headers, *,
+                 body: bytes = b"", body_reader=None,
+                 client_addr: tuple[str, int] | None = None)
+    # attrs: method (upper), path (percent-decoded, "/" if empty),
+    # version, raw_query, path_params dict (raw strings), route_id,
+    # route_kwargs (unused), state dict, client_addr (None on Rust),
+    # app, start_time (monotonic)
+    # lazy settable properties: headers->Headers, query->dict[str,str],
+    # cookies->dict[str,str], body->bytes (SYNC, not awaitable)
+    # lazy: host->str|None, content_type->str|None (raw, incl. boundary)
+    def header(self, name, default=None) -> str | None
+    def last_event_id(self) -> str | None
+    async def body_stream(self) -> AsyncIterator[bytes]
+    async def text(self, encoding="utf-8") -> str
+    async def json(self) -> Any
+    async def form(self) -> dict[str, str]   # urlencoded only
+```
+body_stream: chunks if stream_body=True else one buffered chunk (none
+if empty). json() invalid/empty -> json.JSONDecodeError -> 500 (catch
+for 400). form() non-urlencoded -> ValueError -> 500.
+parse_cookies(header) -> dict (darter.http).
+
+## Response and Headers
+
+```python
+class Response:  # darter.http, top-level
+    def __init__(self, body: bytes|str = b"", status=200,
+                 headers: dict|None = None, content_type=None)
+    @classmethod json(cls, data, status=200, headers=None)
+    @classmethod text(cls, value, status=200, headers=None)
+    @classmethod html(cls, value, status=200, headers=None)
+    @classmethod redirect(cls, location, status=302)
+    @classmethod stream(cls, source, status=200, headers=None, content_type=None)
+    @classmethod empty(cls, status=204, headers=None)
+    def set_cookie(self, name, value, *, path="/", max_age=None,
+                   http_only=True, secure=False, same_site=None)
+    def header(self, name) -> str | None
+    # attrs: status, headers list[tuple[str,str]], body, stream
+```
+Defaults: str -> text/plain; charset=utf-8; non-empty bytes ->
+octet-stream; empty -> no content-type; html -> text/html; charset=utf-8.
+No delete_cookie; set_cookie percent-quotes, no expires/domain.
+TRAP: resp.stream instance attr shadows classmethod; only
+Response.stream(...) works; on streaming resp, .stream is the iterator.
+
+```python
+class Headers:  # darter.http, case-insensitive multi-value
+    def __init__(self, items=())
+    def add(self, key, value); def get(self, key, default=None)  # first
+    def get_all(self, key) -> list[str]
+    __contains__, items() (lower-cased keys), __iter__ (keys), __len__
+class HTTPServer:  # darter.http, Python engine
+    def __init__(self, app, *, idle_timeout=65.0, header_timeout=10.0)
+    async def start(self, host="127.0.0.1", port=8000, *, reuse_port=False)
+    def close_connections(self)
+```
+App exposes no timeout knobs; serve() uses defaults.
+
+## Dependency injection
+
+```python
+def DI(type_: type, *, lazy: bool = False) -> Depends     # darter.DI
+@dataclass(frozen=True) class Depends: type_: type; lazy: bool = False
+def provide(self, type_, factory, scope="app") -> None    # on App
+def override(self, type_, factory, scope=None) -> None   # on App
+```
+- Inject by annotation (db: Database; string annotation matched by
+  __name__ fallback) or marker (db: Database = DI(Database)).
+  Annotated[Database, DI(...)] NOT supported.
+- Factory zero-arg, sync/async. NO dependency graph, NO teardown.
+- Scopes: "app" cached per app (re-provide/override evicts), "request"
+  per request shared across params, "transient" every resolution.
+  Unknown scope -> ProviderError.
+- override: test seam; scope=None inherits provider scope else
+  "request". No app.reset_overrides(); use
+  app.providers.reset_overrides().
+- lazy=True: awaitable proxy, must `db = await db`; marker only.
+- Missing provider -> ProviderError at request time -> 500.
+Providers (darter.di, app.providers): register/override/
+reset_overrides/knows(type_)/type_named(name)/async resolve(type_,
+request_cache)/lazy(type_, request_cache); attr overrides.
+param_is_injected(param, annotation) public-but-internal.
+
+## Config
+
+```python
+def load_config(path: str) -> dict[str, Any]
+def apply_env_overrides(raw: dict, prefix="DARTER") -> dict
+def validate(raw: dict, schema=None) -> Any
+class ConfigError(Exception)
+class Node:  # darter.config; get(key, default=None), __getattr__/
+             # __getitem__/__contains__, read-only
+# App(config="settings.yaml"|dict, config_schema=DataclassTree)
+```
+- Formats: .json, .toml (tomllib >=3.11, tomli 3.10), .yaml/.yml needs
+  PyYAML extra else ConfigError; other ext ConfigError.
+- Env: DARTER_DB__URL=x -> raw["db"]["url"]; __ nests, keys lowered,
+  dicts created, input not mutated. Scalars: true/false bool,
+  null/none/"" None, int, float, else string ("yes" stays string).
+  App prefix fixed DARTER. DARTER_ACCESS_LOG/DARTER_LOG_LEVEL also read
+  separately; DARTER_ACCESS_LOG also lands in config as access_log.
+- No schema: Node; cfg.db.url, cfg["db"], cfg.get, `in`; nested Node,
+  lists/scalars raw; missing attr AttributeError.
+- Schema: dataclass tree; str/int/float/bool/None, Optional/unions,
+  list[X]/tuple/set/frozenset, dict[K,V], nested dataclasses, Any.
+  Missing required/wrong scalar -> ConfigError (bool rejected for
+  int/float, int OK for float); defaults honoured; extra keys ignored;
+  unknown annotations unvalidated; NO coercion ("5" fails int field,
+  env values pre-parsed so usually pass).
+- Framework-read keys: log_level, access_log, debug.
+
+## Files: uploads and downloads
+
+```python
+def parse_size(value: str | int) -> int            # "10MB"==10485760
+def validate_type(content_type, filename, rules) -> bool
+def guess_type(path: str) -> str                  # darter.files
+class MultipartParser:  # darter.files
+    def __init__(self, boundary, on_part, on_data, on_end)
+    def feed(self, chunk: bytes); def finish(self)  # BadRequest malformed
+    # on_part(name, filename, content_type), on_data(bytes), on_end()
+class UploadGuard:      # darter.files
+    def __init__(self, max_size: int|None, rules)
+    def check_part_start(self, name, filename, content_type)  # 415
+    def check_bytes(self, count)                              # 413
+async def send_file(request, path, *, filename=None, media_type=None,
+                    download=False, chunk_size=256*1024) -> Response
+```
+- parse_size binary units, bare number bytes, int passthrough, float
+  OK ("1.5MB"), invalid ValueError. validate_type: ".ext" rule matches
+  filename ext, else fnmatch content type; case-insensitive; any match.
+- Buffered route (default): body read to max(app.max_body,
+  route.max_size) (over 413 pre-handler); recheck len>max_size 413;
+  types set -> requires multipart/form-data (415), boundary (400),
+  every part WITH filename passes validate_type (415); non-file fields
+  unchecked.
+- stream_body=True: declarative max_size/types NOT enforced; handler
+  wires UploadGuard into MultipartParser over request.body_stream().
+  Connection closed after response; unread body is handler's problem.
+- NO request.multipart()/request.files/request.save_files(). Guard only
+  filename parts if form fields also accepted, else text fields 415.
+- send_file MUST be awaited: `return await darter.send_file(...)`;
+  un-awaited -> 200 text "<coroutine object send_file ...>".
+  Streams chunk_size via asyncio.to_thread; media_type default
+  guess_type; accept-ranges: bytes always; content-disposition only
+  download=True (filename default basename, ignored otherwise); no
+  content-length/etag/last-modified; filename unescaped.
+- Range single bytes=a-b|a-|-n -> 206 + content-range, end clamped;
+  multi-range first only; unsatisfiable/malformed/non-bytes -> 416 +
+  content-range bytes */size; no If-Range; empty file 200/206 empty;
+  missing file FileNotFoundError -> 500 (no 404 mapping).
+
+Streaming upload idiom:
+```python
+from darter.files import MultipartParser, UploadGuard
+@app.post("/upload", stream_body=True, max_size="10MB",
+          types=["image/*", ".pdf", ".txt"])
+async def upload(request):
+    boundary = (request.content_type or "").split("boundary=")[-1].strip().strip('"')
+    guard = UploadGuard(darter.parse_size("10MB"), ["image/*", ".pdf", ".txt"])
+    files = []
+    def on_part(name, filename, content_type):
+        if filename is not None:
+            guard.check_part_start(name, filename, content_type)
+            files.append(filename)
+    parser = MultipartParser(boundary, on_part,
+                             lambda d: guard.check_bytes(len(d)), lambda: None)
+    async for chunk in request.body_stream():
+        parser.feed(chunk)
+    parser.finish()
+    return {"stored": files}
+```
+
+## Websockets (WsFacade)
+
+```python
+def websocket(self, path: str, **opts) -> decorator
+# handler(request, ws) positional only, sync/async; NO param/DI
+# injection: request.path_params / request.query. Route = GET; opts to
+# Router.add unconverted (types=/max_size="10MB" meaningless here).
+def broadcast(self, room, message: str|bytes, *, skip_slow=False) -> awaitable
+
+class WsFacade:  # darter.app, same API both engines
+    def __init__(self, impl, app, *, rust=False)
+    async def accept(self, *args, **kwargs) -> WsFacade  # no-op, see below
+    async def send(self, data: str | bytes)
+    async def send_json(self, value)
+    async def receive(self) -> tuple
+    def pause(self); def unpause(self); continue_flow = unpause
+    async def close(self, code=1000, reason="")
+    def join(self, room); def leave(self, room); def leave_all_rooms(self)
+```
+- Handshake accepted BEFORE handler: ws.accept() no-op returns ws; NO
+  subprotocol selection, reject-before-accept, ping(), reject(), state.
+- receive(): ("text", str) | ("binary", bytes) | ("pong", bytes) |
+  ("close", code, reason) 3-TUPLE. `kind, data = await ws.receive()`
+  ValueErrors on close — check msg[0]=="close" first. Pings auto-ponged,
+  never returned. Abrupt drop ("close", 1006, "connection closed").
+  Fragments merged; max message 16MiB (1009); bad UTF-8 text 1002.
+- pause(): stops socket reads, receive() blocks, TCP backpressure;
+  send* continue. unpause() resumes in order. Rust: fire-and-forget.
+- Rooms sync join/leave, auto-removed at handler exit.
+  await app.broadcast(room, msg, skip_slow=False): ALL members incl.
+  sender, no exclude. Python: coroutine, skip_slow writes w/o drain.
+  Rust: Future, skip_slow ignored, failed sends drop member. Before
+  serving: RuntimeError. TRAP: broadcast engine chosen by wheel
+  installed, not serving engine — wheel + app.serve() = reaches nobody.
+- Handler exceptions: Python swallows ConnectionError/
+  IncompleteReadError, others logged+closed; Rust logs
+  ws_handler_failed. Socket closed when handler returns.
+
+Sessions/resume (darter.sessions):
+```python
+@dataclass class SessionEvent:
+    seq: int; type: str; data: Any; ts: float = time.time()
+    def as_dict(self) -> {"seq","type","data","ts"}
+class SessionStore:  # app.sessions
+    def __init__(self, persist=None)
+    def append(self, session_id, type_, data) -> SessionEvent  # seq from 1
+    def events(self, session_id, after_seq=0) -> list[SessionEvent]
+    def last_seq(self, session_id) -> int
+    def trim_before(self, session_id, seq) -> int  # removed count, <=seq
+```
+In-memory per process/worker ONLY. persist(session_id, event) sync
+write hook; no load/replay backend; no survival across death/deploy/
+workers>1; no TTL, trim_before to bound. Resume is a pattern: reconnect
+?after=N (ws) or Last-Event-ID (SSE), replay events(after_seq=N).
+
+Low-level darter.websocket (engine framing, not for handlers):
+websocket_accept_key(client_key); WebSocket(reader, writer, request)
+with accept(subprotocol=None)/reject(status=400, message)/pause/
+unpause/send/send_json/ping(data=b"")/receive/close(code=NORMAL_CLOSE,
+reason=""), attrs request/state/close_code/close_reason/max_message;
+Rooms join/leave/leave_all/members/async broadcast(room, message, *,
+exclude=None, skip_slow=False).
+
+## SSE
+
+```python
+def sse(self, path, **opts) -> decorator  # GET; retry ms, keepalive s;
+                                         # stream_body forwarded, rest dropped
+@dataclass class SSEEvent:  # top-level
+    data: Any = ""; event: str|None = None
+    id: str|int|None = None; retry: int|None = None
+    def format(self) -> str
+def sse_response(request: Request|None, source, *, retry=None,
+                 keepalive=None) -> Response  # top-level
+```
+- Handler: normal HTTP injection; async-gen fn yielding
+  SSEEvent|str|dict, or fn returning async iterator, or returning
+  callable producing one.
+- str -> data: line; dict -> JSON data (no event/id); other ->
+  TypeError mid-stream. Non-str SSEEvent.data json.dumps-ed; multiline
+  split; wire order retry,event,id,data.
+- Headers: text/event-stream, cache-control no-cache,
+  x-accel-buffering no, x-last-event-id-seen echo. Resume:
+  request.last_event_id().
+- retry= sends initial retry line PLUS empty data event (clients see
+  one empty message); per-event SSEEvent(retry=N) same shape.
+- keepalive=S: `: keep-alive` comment every S idle seconds.
+- Or return sse_response(...) from any route; bare async-gen return is
+  SSE-coerced without retry/keepalive/headers.
+
+## Runtime
+
+```python
+def spawn(self, coro) -> Any            # App
+def schedule(self, seconds: float) -> decorator  # App
+# darter.runtime only:
+async def retry(func, *args, *, retries=3, backoff=0.1, max_backoff=10.0,
+                jitter=True, exceptions=(Exception,), **kwargs)
+class CircuitBreaker:
+    def __init__(self, failure_threshold=5, reset_timeout=10.0)
+    async def call(self, func, *args, **kwargs)
+    # state "closed"|"open"|"half-open"
+async def run_blocking(func, *args, **kwargs)
+class Scheduler:
+    def __init__(self, logger); def every(self, seconds, job)
+    def start(self); def start_on(self, loop); async def stop(self)
+class Shedder:
+    def __init__(self, soft_limit=50_000, hard_limit=100_000)
+    def admit(self) -> bool; def release(self)
+    # level 0 full | 1 degraded | 2 minimal
+class Upstream:
+    def __init__(self, base_url, *, pool_size=16, connect_timeout=10.0,
+                 breaker=None, retry_options=None)
+    async def request(self, method, path, *, body=None, headers=None,
+                      timeout=120.0) -> (status, headers dict, body bytes)
+    async def request_stream(self, method, path, *, body=None,
+                             headers=None) -> (status, headers, reader)
+    # reader.read(size=65536)->bytes b"" end; await reader.close(); abort()
+```
+- spawn(coro object): fire-and-forget; Task if loop running else
+  Future (Rust bg loop); exceptions logged background_task_failed,
+  never raised; no cancellation/shutdown management.
+- schedule(seconds): zero-arg sync/async job; FIRST run after seconds,
+  then seconds+duration (drift); errors logged scheduled_job_failed,
+  continues; started by serve/run; late registration starts at once if
+  loop running; returns job; await app.scheduler.stop() halts. Runs
+  once PER WORKER under workers>1.
+- retry(func callable NOT coroutine): retries=3 -> 4 attempts; delay
+  doubles from backoff capped max_backoff, jitter x(0.5+random());
+  only listed exceptions; last error re-raised.
+- CircuitBreaker: failures>=threshold -> open, calls raise
+  ServiceUnavailable 503 until reset_timeout -> half-open; success
+  closes/resets, failure re-opens; half-open admits ALL concurrent
+  calls (no single probe); any Exception counts; success resets count.
+- run_blocking: default thread-pool executor.
+- Upstream: base_url http(s):// validated lazily first request; path
+  prefixes requests; IPv6 OK; default own CircuitBreaker +
+  retry_options {"retries":2,"backoff":0.2}; retries EVERY method incl
+  POST, wrapping breaker+connect; request timeout bounds whole call;
+  request_stream NO timeout param. Response headers lower-cased dict,
+  dup last-wins. Body bytes only; content-length auto if non-empty.
+  Reader must drain to b"" + await close() to pool; abort() discards.
+- Workers: run(workers=N) SO_REUSEPORT shared-nothing (rooms/sessions/
+  app-DI/scheduler per worker). Rust needs fork else warn
+  workers_no_fork + 1 worker. Python multiprocessing daemons, no
+  graceful shutdown, App picklable on spawn platforms. serve() no
+  workers param (reuse_port=True to run several yourself).
+- Shedder: Python engine per-connection admit(); hard limit bare 503+
+  close; level advisory (app.shedder.level). No App params: mutate
+  app.shedder.soft_limit/hard_limit pre-serve or replace. Not passed
+  to Rust core from Python. Level: rising 1 at soft, 2 at 90% hard;
+  falling stays 2 till below soft then 0 (never 1).
+
+## Errors
+
+```python
+def error(self, exc_type) -> decorator  # handler(exc), NO request arg
+class HTTPError(Exception):  # top-level; status=500
+    def __init__(self, message=None, *, status=None, headers=None)
+    # attrs message, status, headers; default_message class attr
+# BadRequest 400, Unauthorized 401, Forbidden 403, NotFound 404,
+# MethodNotAllowed 405, PayloadTooLarge 413, UnsupportedMediaType 415,
+# ServiceUnavailable 503 (all top-level); HTTPException alias and
+# RequestTimeout 408 in darter.errors only.
+def error_response(status, message, headers=None) -> Response
+def default_error_handler(exc: HTTPError) -> Response
+class ErrorHandlerRegistry: register(exc_type, handler); handler_for(exc)
+```
+exc_type must be exception class else TypeError; most specific MRO
+wins; return coerced incl (418, {...}); return None falls through
+(HTTPError default, else 500; debug re-raise); handler raising ->
+logged 500 (debug re-raise). Unhandled non-HTTP -> 500
+{"error":"Internal Server Error"} logged unhandled_error. Default body
+{"error": message} + status/headers. ConfigError, ProviderError also
+top-level.
+
+## Logging
+
+```python
+class Logger:  # darter.logs, app.logger
+    def __init__(self, name="darter", level=20, sink=None, fields=None)
+    def bind(self, **fields) -> Logger
+    def set_level(self, level); def enabled_for(self, level) -> bool
+    def log(self, level, event, **fields)
+    def debug/info/warning/error(self, event, **fields)
+LEVELS = {"debug":10,"info":20,"warning":30,"error":40}; Level=int
+AccessLogSetting = bool|float
+def normalize_access_log(value); def access_log_from_env()
+def level_from_env(default="info")
+```
+JSON lines {"ts","level","logger","event",...fields} to stdout sync;
+sink exceptions suppressed; log_sink replaces stdout. Events:
+listening, unhandled_error, error_handler_failed,
+background_task_failed, scheduled_job (debug), scheduled_job_failed,
+ws_handler_failed (Rust), dispatch_failed, workers_no_fork,
+startup_hooks_skipped.
+ACCESS LOG OFF BY DEFAULT. Opt in App(access_log=True) all,
+App(access_log=0.1) deterministic 1-in-10, "1"/"true"/"yes"/"on",
+"0.1", config access_log, DARTER_ACCESS_LOG. Precedence arg > env >
+config > off. <=0 False, >=1 True, float sample rate; bad string
+ValueError, bad type TypeError. Record event "request", request_id
+12 hex, method, path, status, duration_ms. No line for static,
+404/405, websockets.
+
+## Idioms
+
+Minimal app + DI + error + middleware:
+```python
+import darter
+app = darter.App(config={"title": "x"})
+app.provide(Database, Database, scope="app")
+
+@app.middleware
+async def add_header(request, next_call):
+    response = await next_call()
+    if not isinstance(response, darter.Response):
+        response = darter.Response.json(response)
+    response.headers.append(("x-frame-options", "DENY"))
+    return response
+
+@app.error(DomainError)
+async def handle_domain(exc):
+    return 418, {"domain": str(exc)}
+
+@app.get("/users/{user_id}")
+async def get_user(user_id: int, limit: int = 10,
+                   db: Database = darter.DI(Database)):
+    return {"user_id": user_id, "limit": limit}
+
+app.health_route()
+app.run("127.0.0.1", 8000, workers=4)
+```
+
+Manual body validation (no body models):
+```python
+import json
+@app.post("/items")
+async def create(request):
+    try:
+        data = await request.json()
+    except json.JSONDecodeError:
+        raise darter.BadRequest("invalid JSON")
+    if not isinstance(data.get("name"), str) or not data["name"]:
+        raise darter.BadRequest("name is required")
+    return 201, {"name": data["name"]}
+```
+
+Websocket echo + rooms + pause + resume:
+```python
+@app.websocket("/ws/{session_id}")
+async def socket(request, ws):
+    await ws.accept()  # no-op; pre-accepted
+    sid = request.path_params["session_id"]
+    room = f"chat:{sid}"
+    ws.join(room)
+    for e in app.sessions.events(sid, after_seq=int(request.query.get("after", "0"))):
+        await ws.send_json(e.as_dict())
+    while True:
+        msg = await ws.receive()
+        if msg[0] == "close":   # 3-tuple
+            break
+        kind, data = msg
+        if kind == "text":
+            app.sessions.append(sid, "msg", data)
+            await app.broadcast(room, data)  # includes sender
+```
+
+SSE with resume:
+```python
+@app.sse("/chat/{session_id}/events", retry=3000, keepalive=15)
+async def events(request, session_id: str):
+    cursor = int(request.last_event_id() or 0)
+    for e in app.sessions.events(session_id, after_seq=cursor):
+        yield darter.SSEEvent(data=e.data, event=e.type, id=str(e.seq))
+```
+
+Background + resilience:
+```python
+from darter.runtime import CircuitBreaker, retry, run_blocking, Upstream
+app.spawn(send_email(user_id))            # coroutine object
+@app.schedule(60)
+async def cleanup(): ...
+result = await retry(fetch, url, retries=5, backoff=0.001)
+breaker = CircuitBreaker(failure_threshold=2, reset_timeout=60.0)
+value = await breaker.call(fetch, url)
+data = await run_blocking(cpu_heavy, payload)
+upstream = Upstream("https://api.example.com/v1", pool_size=2)
+status, headers, body = await upstream.request("GET", "/hello")
+```
+
+Testing: serve ephemeral + real requests; app.override(Type, fake);
+app.providers.reset_overrides().
+
+## Traps / anti-patterns
+
+- send_file without await -> 200 text coroutine repr.
+- kind, data = await ws.receive() -> ValueError on close 3-tuple.
+- from darter import retry/CircuitBreaker/Upstream/run_blocking/
+  SessionStore/Logger/Headers -> ImportError (submodules, see Imports).
+- methods="GET" bare string iterates characters; use ("GET",).
+- request.body is sync property; await request.body() is wrong.
+  request.json() invalid -> 500 unless JSONDecodeError caught.
+- resp.stream(...) fails; Response.stream(...) only. No delete_cookie.
+- stream_body=True uploads: declarative limits unenforced; wire guard.
+  Buffered upload handler parsing request.body is fully in memory.
+- app.serve() with Rust wheel installed: app.broadcast reaches nobody.
+- Lazy DI proxy used without await; Annotated DI unsupported; factory
+  expecting arguments (zero-arg only); expecting DI teardown.
+- Config "5" for int field fails (no coercion); extra keys silently
+  ignored; app.config is None when no config given.
+- Assuming sessions/rooms/app-DI/scheduler span workers, survive
+  deploys, or expire. Per-process memory, no TTL.
+- retry(func) retries=3 means 4 attempts; Upstream retries POSTs;
+  request_stream has no timeout; reader not closed leaks pool slot.
+- SSE retry= emits an extra empty data event; dict yields cannot carry
+  event/id (use SSEEvent).
+- Access log expected by default: it is off. Static/404/ws never log.
+- FastAPI/Litestar parity assumptions: see Absences.
+
+## Absences (do not code against these)
+
+No OpenAPI/Swagger generation or docs UI. No request-body model
+validation (pydantic/dataclass/DTO), no response_model. No CORS/auth/
+session-cookie/gzip — no built-in middleware, not ASGI. No
+on_shutdown/lifespan (only on_start). No app.url_for (router.url_for),
+no APIRouter/Router/Controller grouping or includes. No wildcard/
+catch-all routes, {id:int} converters, optional segments, regex routes.
+No header/cookie/body/form param injection; no multi-value query. No
+delete_cookie/expires/domain cookie opts. No ws subprotocol/reject/
+ping on facade. No DI graph/teardown. No config coercion. No durable
+or cross-worker session backend. No in-process TLS/HTTP2 server
+(proxy in front). Guards (Litestar) do not exist; check in middleware
+or handler, raise Unauthorized/Forbidden.
+
+Migration shorthand: FastAPI Depends -> provide+DI/annotation; pydantic
+body -> await request.json() manual; APIRouter -> not yet, flat App;
+BackgroundTasks -> app.spawn; HTTPException -> HTTPError subclasses;
+FileResponse -> await send_file; StreamingResponse -> async-gen return
+/ Response.stream / @app.sse; uvicorn --workers -> app.run(workers=N).
+Litestar Provide -> provide; {id:int} -> {id} + annotation; DTO ->
+manual json; Controller/Router -> not yet; guards -> middleware checks.
+
+When NOT to use darter: need OpenAPI/generated clients; declarative
+body validation as correctness boundary; ASGI middleware ecosystem;
+route grouping/wildcards at scale; shutdown/lifespan teardown; durable
+cross-worker state; in-process TLS/HTTP2 or ASGI deployment; mature
+battle-tested framework today (v0.1.0 alpha, per-engine partials in
+status page, scale numbers unproven).
+
+## Benchmarks (recorded, with method)
+
+Hello-JSON, keep-alive, access log off everywhere, same handler shape.
+Recorded 2026-12-23, Phase 2: 4-core VM, Python 3.12, darter Rust core
+release abi3 wheel, FastAPI/Litestar on uvicorn, client
+benchmarks/run.py asyncio 50 keep-alive connections, 5s measured after
+1s warmup, 0 errors every row. Same-box client+server: comparisons,
+not ceilings; Python client saturates at high RPS. For ceilings use
+oha/wrk from another box: `oha -z 10s -c 50 --no-tui
+http://127.0.0.1:8000/` or `wrk -t4 -c50 -d10s http://127.0.0.1:8000/`.
+Runner: `python benchmarks/run.py [--seconds 5] [--conns 50]`;
+smoke: `python benchmarks/smoke.py` (loopback, understates capacity).
+
+| Case | req/s | p50 | p99 |
+|---|---:|---:|---:|
+| darter `/` workers=1 | 7,824 | 4.66ms | 35.63ms |
+| darter `/` workers=4 | 11,200 | 1.86ms | 60.25ms |
+| darter `/healthz` static workers=1 | 48,460 | 0.83ms | 12.76ms |
+| darter `/healthz` static workers=4 | 44,123 | 0.86ms | 15.97ms |
+| darter `/users/42?limit=10` workers=1 | 7,757 | 5.16ms | 28.24ms |
+| FastAPI `/` workers=1 | 8,713 | 5.47ms | 9.27ms |
+| FastAPI `/` workers=4 | 9,894 | 3.95ms | 48.72ms |
+| Litestar `/` workers=1 | 13,414 | 3.18ms | 12.23ms |
+| Litestar `/` workers=4 | 12,240 | 1.51ms | 63.10ms |
+
+Honest read: Python-handler path darter is FastAPI-class, behind
+Litestar (costs: background asyncio loop + GIL per worker, stdlib json,
+per-request coroutine scheduling across bridge; workers help darter
+most, +43% at 4). Static fast path ~6x handler path at workers=1;
+workers=4 gains nothing there (client saturated; 48k is floor not
+ceiling). p99 noisy on shared VM. Nothing near 1M req/s; no
+Python-per-request design will be; fast path is only route to that
+class and needs real load tool + NIC. 500K-1M connections unproven.
+
+## Repo layout
+
+darter/ Python API: app.py, http.py, router.py, websocket.py, sse.py,
+files.py, di.py, config.py, runtime.py, sessions.py, errors.py,
+logs.py. crates/darter-core Rust server/http1/router/ws/sse/multipart;
+crates/darter-py PyO3 bridge. tests/ pytest real sockets.
+benchmarks/ harness + README numbers. examples/chat.py. docs/ MkDocs
+site, status.md ledger. Invariants: route-id dispatch no double
+routing; static fast path bypasses Python; access log off default;
+same API both engines; never claim shipped without test; update
+docs/status.md with status changes; run docs snippets before commit;
+benchmarks always with method.

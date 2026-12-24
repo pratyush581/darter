@@ -17,3 +17,6 @@ Cargo.lock.orig
 
 # maturin develop output
 darter/_core*.so
+
+# MkDocs build output
+site/

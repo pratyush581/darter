@@ -1,0 +1,72 @@
+site_name: Darter
+site_description: A small, fast, dead-easy async web framework for Python — Rust core, websockets/SSE/uploads first-class.
+site_url: https://pratyush581.github.io/darter/
+repo_url: https://github.com/pratyush581/darter
+repo_name: pratyush581/darter
+edit_uri: edit/main/docs/
+copyright: MIT License
+
+theme:
+  name: material
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: teal
+      accent: deep orange
+      toggle: {icon: material/brightness-7, name: Switch to dark mode}
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: teal
+      accent: deep orange
+      toggle: {icon: material/brightness-4, name: Switch to light mode}
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+    - toc.follow
+
+markdown_extensions:
+  - admonition
+  - pymdownx.details
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed: {alternate_style: true}
+  - pymdownx.highlight: {anchor_linenums: true}
+  - pymdownx.inlinehilite
+  - tables
+  - toc: {permalink: true}
+  - attr_list
+  - md_in_html
+
+nav:
+  - Home: index.md
+  - Tutorial:
+      - Routes & parameters: tutorial/routes.md
+      - Dependency injection: tutorial/dependency-injection.md
+      - Config: tutorial/config.md
+      - Uploads & downloads: tutorial/uploads-downloads.md
+      - Websockets: tutorial/websockets.md
+      - Server-Sent Events: tutorial/sse.md
+      - Middleware & errors: tutorial/middleware-errors.md
+      - Background jobs & resilience: tutorial/background-jobs.md
+      - Static fast path: tutorial/static-fast-path.md
+      - Workers & scaling: tutorial/workers-scaling.md
+  - Concepts & architecture: concepts.md
+  - Benchmarks: benchmarks.md
+  - API reference: api.md
+  - FAQ & migration: faq.md
+  - Status (honest): status.md
+  - Contributing: contributing.md
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/pratyush581/darter
