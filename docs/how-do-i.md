@@ -13,11 +13,11 @@ probably doesn't do it yet — check [Honest status](status.md).
 | Catch the rest of a path | Final segment `{file_path:path}` (slashes included, may be empty) | [Routes](tutorial/routes.md#methods-and-route-options) |
 | Rename a query/header/cookie param | `limit: int = darter.Query(10, alias="n")`, `darter.Header(...)`, `darter.Cookie(...)` | [Depends & validation](tutorial/depends-validation.md) |
 | Accept a typed JSON payload | Annotate a parameter with a dataclass / TypedDict / pydantic / msgspec model — validated, 422 on bad input | [Depends & validation](tutorial/depends-validation.md#body-model-validation) |
-| Return a typed response | Annotate `-> UserOut` for the OpenAPI response schema; return a dict/tuple, e.g. `return 201, {...}` (annotation is documentation, not serialization) | [OpenAPI](tutorial/openapi.md) |
+| Return a typed response | Annotate `-> UserOut` and return `UserOut(...)` — serialized to JSON and documented as the OpenAPI response schema (dict/tuple returns also work, e.g. `return 201, {...}`) | [Routes](tutorial/routes.md#basic-example-typed-payload-and-response-classes) |
 | Set status / headers / cookies | Return `(201, {...})`, or `darter.Response.json(data, status=201, headers={...})` + `resp.set_cookie(...)` / `resp.delete_cookie(...)` | [Routes](tutorial/routes.md#what-you-can-return) |
 | Redirect / HTML / plain text / empty | `Response.redirect(url)`, `Response.html(...)`, `Response.text(...)`, `Response.empty()` (204) | [Routes](tutorial/routes.md#what-you-can-return) |
 | Stream a response | `Response.stream(async_gen)` or return an async generator (SSE) | [SSE](tutorial/sse.md) |
-| Read a form post | `await request.form()` (urlencoded); files are multipart — see uploads | [Routes](tutorial/routes.md#reading-the-request) |
+| Read a form post | `await request.form()` (urlencoded); files are multipart — see uploads | [Routes](tutorial/routes.md#advanced-the-raw-request) |
 | Raise an error | `raise darter.NotFound("...")` (BadRequest/Unauthorized/Forbidden/Conflict/TooManyRequests/…); custom: `@app.error(MyError)` | [Middleware & errors](tutorial/middleware-errors.md) |
 | Build a URL for a route | `app.router.url_for("user", user_id=42)` with `name="user"` on the route (no `app.url_for`) | [Routes](tutorial/routes.md) |
 | Group routes / mount under a prefix | Helper functions taking `app`, or `App(prefix="/api")` (no APIRouter yet) | [Battle-ready](tutorial/battle-ready.md) |
