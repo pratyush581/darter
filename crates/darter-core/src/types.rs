@@ -54,27 +54,25 @@ impl Request {
     }
 }
 
+/// Future returned by [`ChunkSource::next_chunk`].
+pub type ChunkFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Option<std::io::Result<Vec<u8>>>> + Send + 'a>,
+>;
+
 /// A source of response body chunks. Implemented for any
 /// `futures_core::Stream<Item = io::Result<Vec<u8>>> + Unpin`.
 pub trait ChunkSource: Send {
-    fn next_chunk(
-        &mut self,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Option<std::io::Result<Vec<u8>>>> + Send + '_>,
-    >;
+    fn next_chunk(&mut self) -> ChunkFuture<'_>;
 }
 
 impl<S> ChunkSource for S
 where
     S: futures_core::Stream<Item = std::io::Result<Vec<u8>>> + Send + Unpin,
 {
-    fn next_chunk(
-        &mut self,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Option<std::io::Result<Vec<u8>>>> + Send + '_>,
-    > {
-        Box::pin(std::future::poll_fn(|cx| {
-            std::pin::Pin::new(self).poll_next(cx)
+    fn next_chunk(&mut self) -> ChunkFuture<'_> {
+        let this = &mut *self;
+        Box::pin(std::future::poll_fn(move |cx| {
+            std::pin::Pin::new(&mut *this).poll_next(cx)
         }))
     }
 }

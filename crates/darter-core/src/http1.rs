@@ -5,7 +5,7 @@ use std::io;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::types::{Body, HeaderList, Request, Response};
+use crate::types::{Body, HeaderList, Response};
 
 #[derive(Debug, Clone)]
 pub struct HeadLimits {
@@ -28,31 +28,46 @@ pub struct Head {
 }
 
 /// Reads one request head. Returns `Ok(None)` on a clean EOF before any bytes.
+///
+/// The reader is buffered per connection: one socket read typically brings
+/// in the whole head (and often the body / next pipelined request), which is
+/// parsed in-buffer. Bytes past the head stay in the reader and feed
+/// `read_body`, the next keep-alive request, or — via
+/// [`ConnReader::into_parts`] — a websocket upgrade.
 pub async fn read_head<R: AsyncRead + Unpin>(
-    reader: &mut R,
+    reader: &mut ConnReader<R>,
     limits: &HeadLimits,
 ) -> io::Result<Option<Head>> {
-    let line = match read_crlf_line(reader, limits.max_line).await? {
-        None => return Ok(None),
-        Some(l) => l,
-    };
-    let text = String::from_utf8_lossy(&line).into_owned();
-    let parts: Vec<&str> = text.trim().split(' ').collect();
-    if parts.len() != 3 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "malformed request line"));
+    let mut line: Vec<u8> = Vec::with_capacity(128);
+    if !reader.read_line_into(limits.max_line, &mut line).await? {
+        return Ok(None);
     }
-    let version = parse_version(parts[2])?;
+    let (method, target, version) = {
+        let text = String::from_utf8_lossy(&line);
+        let mut parts = text.trim().split(' ');
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(method), Some(target), Some(version), None) => {
+                (method.to_string(), target.to_string(), parse_version(version)?)
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "malformed request line",
+                ))
+            }
+        }
+    };
     let mut headers = HeaderList::new();
     let mut terminated = false;
     for _ in 0..=limits.max_headers {
-        let hline = read_crlf_line(reader, limits.max_line)
-            .await?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "eof in headers"))?;
-        if hline.is_empty() || hline == b"\r" {
+        if !reader.read_line_into(limits.max_line, &mut line).await? {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof in headers"));
+        }
+        if line.is_empty() || line == b"\r" {
             terminated = true;
             break;
         }
-        let text = String::from_utf8_lossy(&hline).into_owned();
+        let text = String::from_utf8_lossy(&line);
         match text.split_once(':') {
             Some((name, value)) if !name.trim().is_empty() => {
                 headers.push((name.trim().to_string(), value.trim().to_string()))
@@ -63,7 +78,7 @@ pub async fn read_head<R: AsyncRead + Unpin>(
     if !terminated {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "too many headers"));
     }
-    Ok(Some(Head { method: parts[0].to_string(), target: parts[1].to_string(), version, headers }))
+    Ok(Some(Head { method, target, version, headers }))
 }
 
 fn parse_version(text: &str) -> io::Result<(u8, u8)> {
@@ -74,42 +89,137 @@ fn parse_version(text: &str) -> io::Result<(u8, u8)> {
     }
 }
 
-/// Reads one CRLF-terminated line (returns the line WITHOUT the terminator).
-/// `Ok(None)` means the peer closed cleanly before sending anything.
-async fn read_crlf_line<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    max: usize,
-) -> io::Result<Option<Vec<u8>>> {
-    let mut buf: Vec<u8> = Vec::with_capacity(128);
-    let mut byte = [0u8; 1];
-    loop {
-        let n = reader.read(&mut byte).await?;
-        if n == 0 {
-            return if buf.is_empty() {
-                Ok(None)
-            } else {
-                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof mid-line"))
-            };
+/// Per-connection buffered reader. Retain one instance for the life of a
+/// connection and pass it to every `read_head` / `read_body` call so bytes
+/// read past a head (body, pipelined requests, websocket frames) are never
+/// lost. Not cancel-safe: dropping a read future mid-flight (e.g. on
+/// timeout) may lose bytes already pulled from the socket, so the
+/// connection must be closed afterwards — which the server does.
+pub struct ConnReader<R> {
+    inner: R,
+    buf: Vec<u8>,
+    pos: usize,
+    eof: bool,
+}
+
+/// Socket read size. A typical head fits in one fill.
+const READ_CHUNK: usize = 8 * 1024;
+
+impl<R: AsyncRead + Unpin> ConnReader<R> {
+    pub fn new(inner: R) -> Self {
+        ConnReader { inner, buf: Vec::new(), pos: 0, eof: false }
+    }
+
+    /// Splits into the raw reader and any buffered-but-unconsumed bytes
+    /// (e.g. websocket frames that arrived with the upgrade head).
+    pub fn into_parts(self) -> (R, Vec<u8>) {
+        let leftover = self.buf[self.pos..].to_vec();
+        (self.inner, leftover)
+    }
+
+    fn available(&self) -> &[u8] {
+        &self.buf[self.pos..]
+    }
+
+    /// One socket read into the buffer's spare capacity.
+    async fn fill(&mut self) -> io::Result<()> {
+        if self.eof {
+            return Ok(());
         }
-        buf.push(byte[0]);
-        if buf.len() > max {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos >= READ_CHUNK {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
         }
-        if byte[0] == b'\n' {
-            if buf.ends_with(b"\r\n") {
-                buf.pop();
-                buf.pop();
-            } else {
-                buf.pop();
+        if self.buf.capacity() - self.buf.len() < READ_CHUNK {
+            self.buf.reserve(READ_CHUNK);
+        }
+        let mut read_buf = tokio::io::ReadBuf::uninit(self.buf.spare_capacity_mut());
+        self.inner.read_buf(&mut read_buf).await?;
+        let filled = read_buf.filled().len();
+        if filled == 0 {
+            self.eof = true;
+        } else {
+            // SAFETY: `read_buf` initialized the first `filled` bytes of the
+            // spare capacity, so extending the length over them is sound.
+            unsafe { self.buf.set_len(self.buf.len() + filled) };
+        }
+        Ok(())
+    }
+
+    /// Reads one CRLF- (or LF-) terminated line into `out`, without the
+    /// terminator. `Ok(false)` means the peer closed cleanly before sending
+    /// anything. `max` bounds the raw line including its terminator, as the
+    /// old byte-at-a-time reader did.
+    async fn read_line_into(&mut self, max: usize, out: &mut Vec<u8>) -> io::Result<bool> {
+        loop {
+            if let Some(rel) = self.available().iter().position(|&b| b == b'\n') {
+                if rel + 1 > max {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
+                }
+                let mut end = self.pos + rel;
+                if end > self.pos && self.buf[end - 1] == b'\r' {
+                    end -= 1;
+                }
+                out.clear();
+                out.extend_from_slice(&self.buf[self.pos..end]);
+                self.pos += rel + 1;
+                if self.pos == self.buf.len() {
+                    self.buf.clear();
+                    self.pos = 0;
+                }
+                return Ok(true);
             }
-            return Ok(Some(buf));
+            if self.eof {
+                return if self.available().is_empty() {
+                    Ok(false)
+                } else {
+                    Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof mid-line"))
+                };
+            }
+            if max > 0 && self.available().len() >= max {
+                // No terminator yet and any completion would exceed `max`.
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
+            }
+            self.fill().await?;
         }
+    }
+
+    /// Fills `out` exactly, draining the buffer first. Large remainders read
+    /// straight from the socket into `out` (`read_exact` never over-reads,
+    /// so nothing is lost); small ones go through the buffer so a following
+    /// pipelined message arriving in the same segment is retained.
+    async fn read_exact_into(&mut self, out: &mut [u8]) -> io::Result<()> {
+        let mut filled = 0;
+        while filled < out.len() {
+            let avail = self.available().len();
+            if avail > 0 {
+                let n = avail.min(out.len() - filled);
+                out[filled..filled + n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+                self.pos += n;
+                filled += n;
+                if self.pos == self.buf.len() {
+                    self.buf.clear();
+                    self.pos = 0;
+                }
+            } else if out.len() - filled >= READ_CHUNK {
+                self.inner.read_exact(&mut out[filled..]).await?;
+                filled = out.len();
+            } else if self.eof {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof in body"));
+            } else {
+                self.fill().await?;
+            }
+        }
+        Ok(())
     }
 }
 
 /// Reads the request body (Content-Length or chunked), capped.
 pub async fn read_body<R: AsyncRead + Unpin>(
-    reader: &mut R,
+    reader: &mut ConnReader<R>,
     head: &Head,
     limits: &HeadLimits,
 ) -> io::Result<Vec<u8>> {
@@ -147,19 +257,20 @@ pub async fn read_body<R: AsyncRead + Unpin>(
         return Err(io::Error::new(io::ErrorKind::InvalidData, "body too large"));
     }
     let mut body = vec![0u8; length];
-    reader.read_exact(&mut body).await?;
+    reader.read_exact_into(&mut body).await?;
     Ok(body)
 }
 
 async fn read_chunked_body<R: AsyncRead + Unpin>(
-    reader: &mut R,
+    reader: &mut ConnReader<R>,
     max: usize,
 ) -> io::Result<Vec<u8>> {
     let mut body = Vec::new();
+    let mut line: Vec<u8> = Vec::with_capacity(64);
     loop {
-        let line = read_crlf_line(reader, 1024).await?.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::UnexpectedEof, "eof in chunked body")
-        })?;
+        if !reader.read_line_into(1024, &mut line).await? {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof in chunked body"));
+        }
         let text = String::from_utf8_lossy(&line);
         let size_text = text.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_text, 16)
@@ -167,22 +278,23 @@ async fn read_chunked_body<R: AsyncRead + Unpin>(
         if size == 0 {
             // trailers until empty line
             loop {
-                match read_crlf_line(reader, 1024).await? {
-                    None => break,
-                    Some(l) if l.is_empty() || l == b"\r" => break,
-                    Some(_) => continue,
+                if !reader.read_line_into(1024, &mut line).await? {
+                    break;
+                }
+                if line.is_empty() || line == b"\r" {
+                    break;
                 }
             }
             return Ok(body);
         }
-        if body.len() + size > max {
+        if size > max - body.len() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "chunked body too large"));
         }
-        let mut chunk = vec![0u8; size];
-        reader.read_exact(&mut chunk).await?;
-        body.extend_from_slice(&chunk);
+        let start = body.len();
+        body.resize(start + size, 0);
+        reader.read_exact_into(&mut body[start..]).await?;
         let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf).await?;
+        reader.read_exact_into(&mut crlf).await?;
         if crlf != *b"\r\n" {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "missing chunk terminator"));
         }
@@ -299,7 +411,7 @@ async fn write_chunk<W: AsyncWrite + Unpin>(
     writer.flush().await
 }
 
-fn http_date() -> String {
+pub fn http_date() -> String {
     // RFC 7231 date without pulling chrono: seconds-precision UTC from the
     // unix epoch is enough for a Date header.
     let now = std::time::SystemTime::now()

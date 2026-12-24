@@ -12,3 +12,6 @@ requires-python = ">=3.10"
 # The extension is installed as darter._core next to the pure-Python package.
 module-name = "darter._core"
 features = ["pyo3/extension-module"]
+# Ship the pure-Python darter/ package (repo root) in the same wheel,
+# with the extension inside it as darter/_core.*.so.
+python-source = "../.."
