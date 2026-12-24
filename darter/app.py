@@ -1728,6 +1728,19 @@ class App:
             return response
         if isinstance(value, (dict, list)):
             return Response.json(value)
+        # Typed response class: dataclass / msgspec Struct / pydantic model
+        import dataclasses as _dc
+        if _dc.is_dataclass(value) and not isinstance(value, type):
+            return Response.json(_dc.asdict(value))
+        if type(value).__module__.startswith("msgspec") or hasattr(
+                type(value), "__struct_fields__"):
+            try:
+                import msgspec as _ms
+                return Response.json(_ms.to_builtins(value))
+            except Exception:
+                pass
+        if hasattr(value, "model_dump"):
+            return Response.json(value.model_dump(mode="json"))
         if isinstance(value, str):
             return Response.text(value)
         if isinstance(value, (bytes, bytearray)):

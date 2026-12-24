@@ -352,3 +352,36 @@ def test_gc_tuning_opt_in_env_subprocess() -> None:
     # 2000,10,10 on 3.13+): assert untouched, not a hard-coded value.
     assert lines[0] == "[]" and lines[2].startswith("True (") \
         and not lines[2].startswith("True (100000,")
+
+
+from dataclasses import dataclass as _dataclass
+
+
+@_dataclass
+class _CreateUser:
+    name: str
+    age: int
+
+
+@_dataclass
+class _UserOut:
+    id: int
+    name: str
+
+
+def test_typed_payload_and_response_classes():
+    from darter.testing import TestClient
+
+    CreateUser, UserOut = _CreateUser, _UserOut
+
+    app = darter.App()
+
+    @app.post("/users")
+    async def create(payload: _CreateUser) -> _UserOut:
+        return _UserOut(id=1, name=payload.name)
+
+    with TestClient(app) as client:
+        r = client.post("/users", json={"name": "Ada", "age": 36})
+        assert r.status_code == 200
+        assert r.json() == {"id": 1, "name": "Ada"}
+        assert client.post("/users", json={"name": "Ada"}).status_code == 422
