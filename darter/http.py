@@ -9,13 +9,15 @@ response bodies (SSE, file downloads, proxied LLM tokens) are first-class.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 import urllib.parse
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from email.utils import formatdate
-from typing import Any, AsyncIterator, Iterable, Optional, Union
+from typing import Any, overload
 
-__all__ = ["Headers", "Request", "Response", "HTTPServer"]
+__all__ = ["HTTPServer", "Headers", "Request", "Response"]
 
 MAX_LINE = 16 * 1024
 MAX_HEADERS = 128
@@ -48,7 +50,11 @@ class Headers:
     def add(self, key: str, value: str) -> None:
         self._d.setdefault(key.lower(), []).append(value)
 
-    def get(self, key: str, default: Optional[str] = None) -> Optional[str]:
+    @overload
+    def get(self, key: str, default: str) -> str: ...
+    @overload
+    def get(self, key: str, default: str | None = None) -> str | None: ...
+    def get(self, key: str, default: str | None = None) -> str | None:
         values = self._d.get(key.lower())
         return values[0] if values else default
 
@@ -58,12 +64,12 @@ class Headers:
     def __contains__(self, key: object) -> bool:
         return isinstance(key, str) and key.lower() in self._d
 
-    def items(self) -> Iterable[tuple[str, str]]:
+    def items(self) -> Iterator[tuple[str, str]]:
         for key, values in self._d.items():
             for value in values:
                 yield key, value
 
-    def __iter__(self) -> Iterable[str]:
+    def __iter__(self) -> Iterator[str]:
         return iter(self._d.keys())
 
     def __len__(self) -> int:
@@ -86,13 +92,25 @@ class Request:
     """One HTTP request. Route params land in `path_params`."""
 
     __slots__ = (
-        "method", "path", "raw_query", "version", "headers", "query", "cookies",
-        "path_params", "body", "_body_reader", "app", "start_time", "state",
-        "client_addr", "route_kwargs",
+        "_body_reader",
+        "app",
+        "body",
+        "client_addr",
+        "cookies",
+        "headers",
+        "method",
+        "path",
+        "path_params",
+        "query",
+        "raw_query",
+        "route_kwargs",
+        "start_time",
+        "state",
+        "version",
     )
 
     def __init__(self, method: str, target: str, version: str, headers: Headers,
-                 *, body: bytes = b"", body_reader: Optional["_BodyReader"] = None,
+                 *, body: bytes = b"", body_reader: _BodyReader | None = None,
                  client_addr: tuple[str, int] | None = None) -> None:
         self.method = method.upper()
         self.version = version
@@ -104,7 +122,7 @@ class Request:
         self.start_time = time.monotonic()
         self._body_reader = body_reader
         self.body: bytes = body
-        self.app = None
+        self.app: Any = None
 
         path, _, raw_query = target.partition("?")
         # Normalise e.g. "/a//b" lightly; keep decoding to the router.
@@ -117,17 +135,17 @@ class Request:
         self.cookies = parse_cookies(cookie_header) if cookie_header else {}
 
     @property
-    def host(self) -> Optional[str]:
+    def host(self) -> str | None:
         return self.headers.get("host")
 
     @property
-    def content_type(self) -> Optional[str]:
+    def content_type(self) -> str | None:
         return self.headers.get("content-type")
 
-    def header(self, name: str, default: Optional[str] = None) -> Optional[str]:
+    def header(self, name: str, default: str | None = None) -> str | None:
         return self.headers.get(name, default)
 
-    def last_event_id(self) -> Optional[str]:
+    def last_event_id(self) -> str | None:
         return self.headers.get("last-event-id")
 
     async def body_stream(self) -> AsyncIterator[bytes]:
@@ -165,7 +183,7 @@ class Request:
 class _BodyReader:
     """Reads a streaming request body from the connection."""
 
-    def __init__(self, reader: asyncio.StreamReader, content_length: Optional[int],
+    def __init__(self, reader: asyncio.StreamReader, content_length: int | None,
                  chunked: bool) -> None:
         self._reader = reader
         self._remaining = content_length if content_length is not None else 0
@@ -222,14 +240,18 @@ class _BodyReader:
 class Response:
     """A response: fixed body, or an async-iterable stream."""
 
-    def __init__(self, body: Union[bytes, str] = b"", status: int = 200,
-                 headers: Optional[dict[str, str]] = None,
-                 content_type: Optional[str] = None) -> None:
+    def __init__(self, body: bytes | str = b"", status: int = 200,
+                 headers: dict[str, str] | None = None,
+                 content_type: str | None = None) -> None:
         self.status = status
         self.headers: list[tuple[str, str]] = [(k, v) for k, v in (headers or {}).items()]
         self._set_cookies: list[str] = []
-        self.body: Optional[bytes] = None
-        self.stream: Optional[AsyncIterator[bytes]] = None
+        self.body: bytes | None = None
+        # The streaming body. Also exposed as .stream for compatibility;
+        # that name is shared with the Response.stream() constructor, so
+        # the typed internal attribute is _stream.
+        self._stream: AsyncIterator[bytes] | None = None
+        self.stream = None  # type: ignore[method-assign,assignment]
         if content_type:
             self.headers.append(("content-type", content_type))
         if isinstance(body, str):
@@ -244,45 +266,45 @@ class Response:
     # -- construction helpers ---------------------------------------------
     @classmethod
     def json(cls, data: Any, status: int = 200,
-             headers: Optional[dict[str, str]] = None) -> "Response":
+             headers: dict[str, str] | None = None) -> Response:
         return cls(json.dumps(data).encode(), status=status, headers=headers,
                    content_type="application/json")
 
     @classmethod
     def text(cls, value: str, status: int = 200,
-             headers: Optional[dict[str, str]] = None) -> "Response":
+             headers: dict[str, str] | None = None) -> Response:
         return cls(value, status=status, headers=headers)
 
     @classmethod
     def html(cls, value: str, status: int = 200,
-             headers: Optional[dict[str, str]] = None) -> "Response":
+             headers: dict[str, str] | None = None) -> Response:
         return cls(value, status=status, headers=headers,
                    content_type="text/html; charset=utf-8")
 
     @classmethod
-    def redirect(cls, location: str, status: int = 302) -> "Response":
+    def redirect(cls, location: str, status: int = 302) -> Response:
         return cls(b"", status=status, headers={"location": location})
 
     @classmethod
-    def stream(cls, source: Union[AsyncIterator[Union[bytes, str]],
-                                  Callable[[], AsyncIterator[Union[bytes, str]]]],
-               status: int = 200, headers: Optional[dict[str, str]] = None,
-               content_type: Optional[str] = None) -> "Response":
+    def stream(cls, source: AsyncIterator[bytes | str] | Callable[[], AsyncIterator[bytes | str]],
+               status: int = 200, headers: dict[str, str] | None = None,
+               content_type: str | None = None) -> Response:
         if callable(source):
             source = source()
         resp = cls(b"", status=status, headers=headers, content_type=content_type)
         resp.body = None
-        resp.stream = _encode_stream(source)
+        resp._stream = _encode_stream(source)
+        resp.stream = resp._stream  # type: ignore[method-assign,assignment]
         return resp
 
     @classmethod
-    def empty(cls, status: int = 204, headers: Optional[dict[str, str]] = None) -> "Response":
+    def empty(cls, status: int = 204, headers: dict[str, str] | None = None) -> Response:
         return cls(b"", status=status, headers=headers)
 
     # -- cookies -----------------------------------------------------------
-    def set_cookie(self, name: str, value: str, *, path: str = "/", max_age: Optional[int] = None,
+    def set_cookie(self, name: str, value: str, *, path: str = "/", max_age: int | None = None,
                    http_only: bool = True, secure: bool = False,
-                   same_site: Optional[str] = None) -> None:
+                   same_site: str | None = None) -> None:
         parts = [f"{name}={urllib.parse.quote(value)}", f"Path={path}"]
         if max_age is not None:
             parts.append(f"Max-Age={max_age}")
@@ -294,7 +316,7 @@ class Response:
             parts.append("HttpOnly")
         self._set_cookies.append("; ".join(parts))
 
-    def header(self, name: str) -> Optional[str]:
+    def header(self, name: str) -> str | None:
         low = name.lower()
         for key, value in self.headers:
             if key.lower() == low:
@@ -302,11 +324,11 @@ class Response:
         return None
 
     def __repr__(self) -> str:  # pragma: no cover
-        kind = "stream" if self.stream else f"{len(self.body or b'')}b"
+        kind = "stream" if self._stream else f"{len(self.body or b'')}b"
         return f"<Response {self.status} {kind}>"
 
 
-async def _encode_stream(source: AsyncIterator[Union[bytes, str]]) -> AsyncIterator[bytes]:
+async def _encode_stream(source: AsyncIterator[bytes | str]) -> AsyncIterator[bytes]:
     async for chunk in source:
         if isinstance(chunk, str):
             yield chunk.encode("utf-8")
@@ -322,11 +344,26 @@ class HTTPServer:
         self.app = app
         self.idle_timeout = idle_timeout
         self.header_timeout = header_timeout
+        self._writers: set[asyncio.StreamWriter] = set()
 
-    async def start(self, host: str = "127.0.0.1", port: int = 8000) -> asyncio.AbstractServer:
+    async def start(self, host: str = "127.0.0.1", port: int = 8000,
+                    *, reuse_port: bool = False) -> asyncio.AbstractServer:
+        # reuse_port (SO_REUSEPORT, Unix) lets N worker processes share
+        # the port; reuse_address alone does not.
         return await asyncio.start_server(
-            self._handle_connection, host, port, limit=MAX_LINE, reuse_address=True,
+            self._handle_connection, host, port, limit=MAX_LINE,
+            reuse_address=True, reuse_port=reuse_port or None,
         )
+
+    def close_connections(self) -> None:
+        """Force-close every live connection (shutdown / test teardown).
+
+        Without this, Server.wait_closed() waits indefinitely for idle
+        keep-alive or websocket connections whose handlers are blocked
+        reading."""
+        for writer in list(self._writers):
+            with contextlib.suppress(Exception):
+                writer.close()
 
     async def _handle_connection(self, reader: asyncio.StreamReader,
                                  writer: asyncio.StreamWriter) -> None:
@@ -339,7 +376,7 @@ class HTTPServer:
             finally:
                 writer.close()
             return
-        peer = writer.get_extra_info("peername")
+        self._writers.add(writer)
         try:
             keep_alive = True
             first = True
@@ -358,16 +395,18 @@ class HTTPServer:
                 keep_alive = self._wants_keep_alive(request)
                 route, params, allowed = app.router.resolve(request.method, request.path)
                 if route is None:
+                    # No registered handler for this method+path. (A
+                    # registered OPTIONS handler resolves above like any
+                    # other method; this auto-OPTIONS is only a fallback.)
                     if request.method == "OPTIONS" and allowed:
                         response = Response.empty(200, headers={"allow": ", ".join(allowed)})
                     elif allowed:
                         from .errors import MethodNotAllowed
-                        response = app.translate_error(
-                            MethodNotAllowed(headers={"allow": ", ".join(allowed)})
-                        )
+                        response = await self._error_response(
+                            MethodNotAllowed(headers={"allow": ", ".join(allowed)}))
                     else:
                         from .errors import NotFound
-                        response = app.translate_error(NotFound())
+                        response = await self._error_response(NotFound())
                     # The request body has not been consumed. Closing avoids
                     # treating its bytes as the next keep-alive request line.
                     response.headers.append(("connection", "close"))
@@ -401,32 +440,62 @@ class HTTPServer:
                 if body_error:
                     from .errors import BadRequest, PayloadTooLarge
                     exc = PayloadTooLarge() if body_error == "too_large" else BadRequest()
-                    response = app.translate_error(exc)
+                    response = await self._error_response(exc)
                     response.headers.append(("connection", "close"))
                     await self._send(writer, request, response)
                     return
 
-                response = await app.dispatch(request, route, reader, writer)
+                try:
+                    response = await app.dispatch(request, route, reader, writer)
+                except (ConnectionError, asyncio.IncompleteReadError):
+                    return  # client went away mid-request / mid-websocket
+                except Exception as exc:  # noqa: BLE001 - last-resort guard
+                    # _dispatch_http maps handler errors itself; reaching
+                    # here means debug re-raise, a failing error handler,
+                    # or a websocket handler error. Never leak the task.
+                    logger = getattr(app, "logger", None)
+                    if logger is not None:
+                        logger.error("dispatch_failed",
+                                     error=f"{type(exc).__name__}: {exc}")
+                    if getattr(route, "websocket", False):
+                        return
+                    response = Response.json(
+                        {"error": "Internal Server Error"}, status=500)
+                    response.headers.append(("connection", "close"))
+                    with contextlib.suppress(ConnectionError, RuntimeError):
+                        await self._send(writer, request, response)
+                    return
                 if response is None:  # connection was upgraded (websocket)
                     return
-                if response.stream is not None:
+                if response._stream is not None:
                     keep_alive = False  # streamed until close for simplicity
                 if not keep_alive and response.header("connection") is None:
                     response.headers.append(("connection", "close"))
-                await self._send(writer, request, response)
-                if keep_alive and response.stream is None:
+                try:
+                    await self._send(writer, request, response)
+                except (ConnectionError, RuntimeError):
+                    return
+                if keep_alive and response._stream is None:
                     continue
                 break
         finally:
+            self._writers.discard(writer)
             app.shedder.release()
-            try:
+            with contextlib.suppress(Exception):
                 writer.close()
-            except Exception:
-                pass
+
+    async def _error_response(self, exc: BaseException) -> Response:
+        """Map an error through the app, awaiting async custom handlers."""
+        translate_async = getattr(self.app, "translate_error_async", None)
+        if translate_async is not None:
+            result: Response = await translate_async(exc)
+            return result
+        result = self.app.translate_error(exc)
+        return result
 
     # -- reading -----------------------------------------------------------
     async def _read_head(self, reader: asyncio.StreamReader,
-                         writer: asyncio.StreamWriter) -> Optional[Request]:
+                         writer: asyncio.StreamWriter) -> Request | None:
         line = await reader.readline()
         if not line:
             return None
@@ -459,7 +528,7 @@ class HTTPServer:
                        client_addr=writer.get_extra_info("peername"))
 
     @staticmethod
-    def _body_framing(request: Request) -> tuple[Optional[int], bool]:
+    def _body_framing(request: Request) -> tuple[int | None, bool]:
         lengths = request.headers.get_all("content-length")
         encodings = request.headers.get_all("transfer-encoding")
         if len(lengths) > 1 or len(encodings) > 1 or (lengths and encodings):
@@ -476,7 +545,7 @@ class HTTPServer:
         return int(value), False
 
     @classmethod
-    def _content_length(cls, request: Request) -> Optional[int]:
+    def _content_length(cls, request: Request) -> int | None:
         return cls._body_framing(request)[0]
 
     @classmethod
@@ -529,19 +598,19 @@ class HTTPServer:
         out: list[bytes] = [status_line.encode("latin-1")]
         seen = {name.lower() for name, _ in response.headers}
         out.append(b"server: darter\r\n")
-        out.append(f"date: {formatdate(usegmt=True)}\r\n".encode())
+        out.append(f"date: {_http_date()}\r\n".encode())
 
         is_head = request.method == "HEAD"
         no_body_status = 100 <= response.status < 200 or response.status in (204, 304)
         no_body = is_head or no_body_status
-        chunked = (response.stream is not None and not no_body
+        chunked = (response._stream is not None and not no_body
                    and request.version == "HTTP/1.1")
-        if response.stream is not None and not no_body:
+        if response._stream is not None and not no_body:
             if chunked and "transfer-encoding" not in seen:
                 out.append(b"transfer-encoding: chunked\r\n")
             elif not chunked and "connection" not in seen:
                 out.append(b"connection: close\r\n")
-        elif response.stream is None:
+        elif response._stream is None:
             body = response.body or b""
             if "content-length" not in seen and not no_body_status:
                 out.append(f"content-length: {len(body)}\r\n".encode())
@@ -564,9 +633,9 @@ class HTTPServer:
             await writer.drain()
             return
 
-        if response.stream is not None:
+        if response._stream is not None:
             try:
-                async for chunk in response.stream:
+                async for chunk in response._stream:
                     if not chunk:
                         continue
                     if chunked:
@@ -588,3 +657,15 @@ class HTTPServer:
 
 class _BodyTooLarge(Exception):
     pass
+
+
+_DATE_CACHE: tuple[int, str] = (0, "")
+
+
+def _http_date() -> str:
+    """RFC 7231 Date header, recomputed at most once per second."""
+    global _DATE_CACHE
+    now = int(time.time())
+    if _DATE_CACHE[0] != now:
+        _DATE_CACHE = (now, formatdate(now, usegmt=True))
+    return _DATE_CACHE[1]

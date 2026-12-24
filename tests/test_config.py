@@ -1,7 +1,5 @@
 import json
-import os
 from dataclasses import dataclass, field
-from typing import Optional
 
 import darter.config as dcfg
 
@@ -59,7 +57,7 @@ class DbConfig:
 class AppConfig:
     db: DbConfig
     features: list[str] = field(default_factory=list)
-    admin: Optional[str] = None
+    admin: str | None = None
 
 
 def test_typed_validation():

@@ -17,12 +17,12 @@ only resolves when first awaited. Tests override with `app.override(T, fn)`.
 
 from __future__ import annotations
 
-import asyncio
 import inspect
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import Any
 
-__all__ = ["Depends", "Providers", "ProviderError"]
+__all__ = ["Depends", "ProviderError", "Providers"]
 
 
 class ProviderError(Exception):
@@ -40,7 +40,7 @@ class Depends:
 class _Lazy:
     """Awaitable proxy that resolves the dependency on first use."""
 
-    __slots__ = ("_coro_factory", "_value", "_resolved")
+    __slots__ = ("_coro_factory", "_resolved", "_value")
 
     def __init__(self, coro_factory: Callable[[], Any]) -> None:
         self._coro_factory = coro_factory
@@ -73,6 +73,7 @@ class Providers:
         self._providers: dict[type, tuple[Callable[..., Any], str]] = {}
         self._app_cache: dict[type, Any] = {}
         self.overrides: dict[type, Callable[..., Any]] = {}
+        self._override_scopes: dict[type, str] = {}
 
     def register(self, type_: type, factory: Callable[..., Any], scope: str = "app") -> None:
         if scope not in ("app", "request", "transient"):
@@ -80,24 +81,57 @@ class Providers:
         self._providers[type_] = (factory, scope)
         self._app_cache.pop(type_, None)
 
-    def override(self, type_: type, factory: Callable[..., Any]) -> None:
-        """Test seam: replace a provider for this app instance."""
+    def override(self, type_: type, factory: Callable[..., Any],
+                 scope: str | None = None) -> None:
+        """Test seam: replace a provider for this app instance.
+
+        The override inherits the registered provider's scope (an
+        app-scoped provider stays a single shared instance when faked);
+        pass ``scope`` to force a different one. With no registered
+        provider, the default scope is "request". Any already-cached
+        app-scoped instance is evicted so the override takes effect.
+        """
+        if scope is not None and scope not in ("app", "request", "transient"):
+            raise ProviderError(f"unknown scope: {scope!r}")
         self.overrides[type_] = factory
+        if scope is None:
+            self._override_scopes.pop(type_, None)
+        else:
+            self._override_scopes[type_] = scope
+        self._app_cache.pop(type_, None)
 
     def reset_overrides(self) -> None:
+        for type_ in self.overrides:
+            self._app_cache.pop(type_, None)
         self.overrides.clear()
+        self._override_scopes.clear()
 
     def knows(self, type_: Any) -> bool:
         return type_ in self._providers or type_ in self.overrides
 
+    def type_named(self, name: str) -> type | None:
+        """Provider type with this ``__name__``, if any.
+
+        Fallback for string annotations that get_type_hints cannot resolve
+        (e.g. a class defined inside a function, under
+        ``from __future__ import annotations`` in user code).
+        """
+        for type_ in (*self.overrides, *self._providers):
+            if getattr(type_, "__name__", None) == name:
+                return type_
+        return None
+
     async def resolve(self, type_: type, request_cache: dict[type, Any]) -> Any:
+        entry = self._providers.get(type_)
         factory = self.overrides.get(type_)
-        scope = "request"
-        if factory is None:
-            entry = self._providers.get(type_)
-            if entry is None:
-                raise ProviderError(f"no provider registered for {type_!r}")
+        if factory is not None:
+            # Inherit the provider's scope unless explicitly overridden.
+            scope = self._override_scopes.get(
+                type_, entry[1] if entry is not None else "request")
+        elif entry is not None:
             factory, scope = entry
+        else:
+            raise ProviderError(f"no provider registered for {type_!r}")
         if scope == "app":
             if type_ not in self._app_cache:
                 self._app_cache[type_] = await _call(factory)
@@ -119,7 +153,7 @@ async def _call(factory: Callable[..., Any]) -> Any:
     return value
 
 
-def param_is_injected(param: inspect.Parameter, annotation: Any) -> tuple[bool, Optional[Depends]]:
+def param_is_injected(param: inspect.Parameter, annotation: Any) -> tuple[bool, Depends | None]:
     """Decides how a handler parameter is sourced:
     ("injected", marker) for DI, ("plain", None) otherwise."""
     default = param.default

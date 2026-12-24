@@ -15,10 +15,11 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import fields, is_dataclass, MISSING
-from typing import Any
+import types
+from dataclasses import MISSING, fields, is_dataclass
+from typing import Any, Union, get_args, get_origin, get_type_hints
 
-__all__ = ["load_config", "apply_env_overrides", "validate", "Node", "ConfigError"]
+__all__ = ["ConfigError", "Node", "apply_env_overrides", "load_config", "validate"]
 
 
 class ConfigError(Exception):
@@ -33,7 +34,15 @@ def load_config(path: str) -> dict[str, Any]:
     if suffix == ".json":
         return json.loads(data)
     if suffix == ".toml":
-        import tomllib  # stdlib, 3.11+
+        try:
+            import tomllib  # stdlib, 3.11+
+        except ImportError:  # Python 3.10: needs the tomli backport
+            try:
+                import tomli as tomllib  # type: ignore[import-not-found,no-redef]
+            except ImportError as exc:  # pragma: no cover
+                raise ConfigError(
+                    "TOML config on Python 3.10 needs tomli installed"
+                ) from exc
 
         return tomllib.loads(data.decode("utf-8"))
     if suffix in (".yaml", ".yml"):
@@ -99,33 +108,57 @@ def validate(raw: dict[str, Any], schema: Any = None) -> Any:
 
 
 def _build(raw: Any, schema: Any) -> Any:
-    if schema in (str, int, float, bool):
-        if not isinstance(raw, schema):
-            raise ConfigError(f"expected {schema.__name__}, got {raw!r}")
-        return raw
     if schema is Any:
         return raw
-    origin = getattr(schema, "__origin__", None)
-    if origin in (list, tuple):
-        item_type = schema.__args__[0] if schema.__args__ else Any
+    if schema in (str, int, float, bool):
+        # bool is a subclass of int: reject it for int/float fields, and
+        # accept a plain int where a float is declared.
+        if schema is float and isinstance(raw, int) and not isinstance(raw, bool):
+            return float(raw)
+        if not isinstance(raw, schema) or (schema is int and isinstance(raw, bool)):
+            raise ConfigError(f"expected {schema.__name__}, got {raw!r}")
+        return raw
+    if schema is type(None):
+        if raw is not None:
+            raise ConfigError(f"expected None, got {raw!r}")
+        return raw
+    origin = get_origin(schema)
+    args = get_args(schema)
+    if origin is Union or isinstance(schema, types.UnionType):
+        # Optional[X] and friends: first arm that validates wins.
+        errors: list[str] = []
+        for arm in args:
+            try:
+                return _build(raw, arm)
+            except ConfigError as exc:
+                errors.append(str(exc))
+        raise ConfigError(f"value {raw!r} matches no arm of {schema!r}: {errors}")
+    if origin in (list, tuple, set, frozenset):
+        item_type = args[0] if args else Any
         if not isinstance(raw, (list, tuple)):
             raise ConfigError(f"expected a list, got {raw!r}")
-        return type(origin)([_build(item, item_type) for item in raw]) if origin is list \
-            else tuple([_build(item, item_type) for item in raw])
+        items = [_build(item, item_type) for item in raw]
+        return origin(items)
     if origin is dict:
         if not isinstance(raw, dict):
             raise ConfigError(f"expected a dict, got {raw!r}")
-        value_type = schema.__args__[1] if len(schema.__args__) > 1 else Any
-        return {k: _build(v, value_type) for k, v in raw.items()}
-    if origin is type(None):
-        return raw
-    if is_dataclass(schema):
+        key_type = args[0] if args else Any
+        value_type = args[1] if len(args) > 1 else Any
+        return {_build(k, key_type): _build(v, value_type) for k, v in raw.items()}
+    if isinstance(schema, type) and is_dataclass(schema):
         if not isinstance(raw, dict):
             raise ConfigError(f"expected a mapping for {schema.__name__}, got {raw!r}")
+        # Resolve string annotations (future-annotations in user code);
+        # fall back to the raw field.type when a name is not resolvable.
+        try:
+            hints = get_type_hints(schema)
+        except Exception:  # noqa: BLE001 - unresolvable user annotation
+            hints = {}
         kwargs: dict[str, Any] = {}
         for field in fields(schema):
             if field.name in raw:
-                kwargs[field.name] = _build(raw[field.name], field.type)
+                kwargs[field.name] = _build(
+                    raw[field.name], hints.get(field.name, field.type))
             elif field.default is not MISSING or field.default_factory is not MISSING:
                 continue
             else:

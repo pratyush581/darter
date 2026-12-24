@@ -8,20 +8,24 @@ Every error that reaches a handler is mapped to a Response here:
 
 from __future__ import annotations
 
-from typing import Any, Callable, Optional
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .http import Response
 
 __all__ = [
-    "HTTPError",
     "BadRequest",
-    "Unauthorized",
     "Forbidden",
-    "NotFound",
-    "MethodNotAllowed",
-    "RequestTimeout",
-    "PayloadTooLarge",
-    "UnsupportedMediaType",
-    "ServiceUnavailable",
+    "HTTPError",
     "HTTPException",
+    "MethodNotAllowed",
+    "NotFound",
+    "PayloadTooLarge",
+    "RequestTimeout",
+    "ServiceUnavailable",
+    "Unauthorized",
+    "UnsupportedMediaType",
 ]
 
 
@@ -31,8 +35,8 @@ class HTTPError(Exception):
     status = 500
     default_message = "Internal Server Error"
 
-    def __init__(self, message: Optional[str] = None, *, status: Optional[int] = None,
-                 headers: Optional[dict[str, str]] = None) -> None:
+    def __init__(self, message: str | None = None, *, status: int | None = None,
+                 headers: dict[str, str] | None = None) -> None:
         super().__init__(message or self.default_message)
         self.message = message or self.default_message
         if status is not None:
@@ -89,14 +93,15 @@ class ServiceUnavailable(HTTPError):
     default_message = "Service Unavailable"
 
 
-def error_response(status: int, message: str, headers: Any = None) -> "Any":  # Response
+def error_response(status: int, message: str,
+                   headers: dict[str, str] | None = None) -> Response:
     """Build the default JSON error body. Imported lazily to avoid a cycle."""
-    from .http import Response  # noqa: PLC0415
+    from .http import Response
 
     return Response.json({"error": message}, status=status, headers=headers)
 
 
-def default_error_handler(exc: HTTPError) -> "Any":
+def default_error_handler(exc: HTTPError) -> Response:
     return error_response(exc.status, exc.message, exc.headers)
 
 
@@ -104,12 +109,13 @@ class ErrorHandlerRegistry:
     """Maps exception types to handlers, most specific match wins (MRO walk)."""
 
     def __init__(self) -> None:
-        self._handlers: dict[type, Callable[[Exception], Any]] = {}
+        self._handlers: dict[type[BaseException], Callable[[Any], Any]] = {}
 
-    def register(self, exc_type: type, handler: Callable[[Exception], Any]) -> None:
+    def register(self, exc_type: type[BaseException],
+                 handler: Callable[[Any], Any]) -> None:
         self._handlers[exc_type] = handler
 
-    def handler_for(self, exc: Exception) -> Optional[Callable[[Exception], Any]]:
+    def handler_for(self, exc: BaseException) -> Callable[[Any], Any] | None:
         for klass in type(exc).__mro__:
             handler = self._handlers.get(klass)
             if handler is not None:

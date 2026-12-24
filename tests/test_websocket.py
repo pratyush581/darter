@@ -42,7 +42,7 @@ async def test_ping_auto_pong():
     async def handler(request, ws):
         await ws.accept()
         while True:
-            kind, data = await ws.receive()
+            kind, _data = await ws.receive()
             if kind == "close":
                 break
 
@@ -51,6 +51,7 @@ async def test_ping_auto_pong():
         await ws._send_frame(0x9, b"keepme", masked=True)  # ping
         opcode, payload = await ws.recv()
         assert opcode == 0xA and payload == b"keepme"  # pong
+        await ws.close()
 
 
 async def test_pause_resume_flow_control():
@@ -83,6 +84,7 @@ async def test_pause_resume_flow_control():
         await ws.send_text("queued")
         text = await ws.recv_text()
         assert text == "after:queued"
+        await ws.close()
 
 
 async def test_rooms_broadcast():

@@ -3,7 +3,7 @@ import time
 
 import darter
 from darter.errors import ServiceUnavailable
-from darter.runtime import (CircuitBreaker, Shedder, Upstream, retry, run_blocking)
+from darter.runtime import CircuitBreaker, Shedder, Upstream, retry, run_blocking
 from darter.sessions import SessionStore
 from tests.conftest import TestClient
 
@@ -72,7 +72,7 @@ async def test_scheduler_runs_jobs():
     async def tick():
         ran.append(1)
 
-    async with TestClient(app) as client:
+    async with TestClient(app):
         await asyncio.sleep(0.2)
         assert len(ran) >= 2
 
@@ -117,7 +117,7 @@ async def test_upstream_pooled_client_against_darter():
 
     async with TestClient(app) as client:
         upstream = Upstream(f"http://127.0.0.1:{client.port}", pool_size=2)
-        status, headers, reader = await upstream.request_stream("GET", "/hello")
+        status, _headers, reader = await upstream.request_stream("GET", "/hello")
         assert status == 200
         chunks = []
         while True:
@@ -127,6 +127,10 @@ async def test_upstream_pooled_client_against_darter():
             chunks.append(chunk)
         assert b"".join(chunks) == b"stream-ed"
 
-        # second request reuses the pooled connection
-        status, headers, buffered = await upstream.request("GET", "/hello")
+        await reader.close()
+
+        # second request reuses the pooled connection; request() buffers
+        # the whole body and returns (status, headers, body)
+        status, _headers, buffered = await upstream.request("GET", "/hello")
         assert status == 200
+        assert buffered == b"stream-ed"

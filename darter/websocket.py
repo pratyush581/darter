@@ -15,9 +15,9 @@ import base64
 import hashlib
 import json
 import struct
-from typing import Any, AsyncIterator, Callable, Iterable, Optional, Union
+from typing import Any
 
-__all__ = ["WebSocket", "Rooms", "websocket_accept_key"]
+__all__ = ["Rooms", "WebSocket", "websocket_accept_key"]
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -40,7 +40,8 @@ def websocket_accept_key(client_key: str) -> str:
     return base64.b64encode(digest).decode("ascii")
 
 
-Message = tuple[str, Any]
+# ("text", str) | ("binary"/"ping"/"pong", bytes) | ("close", code, reason)
+Message = tuple[str, Any] | tuple[str, int, str]
 
 
 class WebSocket:
@@ -57,7 +58,7 @@ class WebSocket:
         self._reader = reader
         self._writer = writer
         self.state = "connecting"       # connecting -> open -> closing -> closed
-        self.close_code: Optional[int] = None
+        self.close_code: int | None = None
         self.close_reason: str = ""
         self.max_message = 16 * 1024 * 1024
         self._readable = asyncio.Event()
@@ -65,7 +66,7 @@ class WebSocket:
         self._close_sent = False
 
     # -- handshake ---------------------------------------------------------
-    async def accept(self, subprotocol: Optional[str] = None) -> "WebSocket":
+    async def accept(self, subprotocol: str | None = None) -> WebSocket:
         if self.state != "connecting":
             return self
         key = self.request.headers.get("sec-websocket-key", "")
@@ -112,7 +113,7 @@ class WebSocket:
     continue_flow = unpause
 
     # -- sending -----------------------------------------------------------
-    async def send(self, data: Union[str, bytes]) -> None:
+    async def send(self, data: str | bytes) -> None:
         if self.state != "open":
             raise ConnectionError("websocket is not open")
         if isinstance(data, str):
@@ -155,14 +156,31 @@ class WebSocket:
             if self.state != "open":
                 raise ConnectionError("websocket is not open")
             await self._readable.wait()
-            message = await self._read_message()
+            if self.state != "open":
+                # close() woke us while paused.
+                return ("close", self.close_code or NORMAL_CLOSE,
+                        self.close_reason)
+            try:
+                message = await self._read_message()
+            except (asyncio.IncompleteReadError, ConnectionError):
+                # Abrupt disconnect (no close frame): report it as a close
+                # so handler loops break instead of dying with a traceback.
+                if self.state == "open":
+                    self.state = "closed"
+                    self.close_code = self.close_code or 1006
+                    return ("close", 1006, "connection closed")
+                raise
             kind = message[0]
             if kind == "ping":
-                await self._write_frame(OP_PONG, message[1])
+                payload = message[1]
+                assert isinstance(payload, bytes)
+                await self._write_frame(OP_PONG, payload)
                 continue
             if kind == "close":
-                await self._echo_close(message[1], message[2])
-                return message
+                code = message[1] if len(message) > 1 else NORMAL_CLOSE
+                reason = message[2] if len(message) > 2 else ""
+                await self._echo_close(int(code), str(reason))
+                return ("close", int(code), str(reason))
             return message
 
     async def _read_message(self) -> Message:
@@ -266,6 +284,7 @@ class WebSocket:
         self.close_code = self.close_code or code
         self.close_reason = self.close_reason or reason
         self.state = "closed"
+        self._readable.set()
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"<WebSocket {self.state}>"
@@ -316,8 +335,8 @@ class Rooms:
     def members(self, room: str) -> list[WebSocket]:
         return list(self._rooms.get(room, ()))
 
-    async def broadcast(self, room: str, message: Union[str, bytes],
-                        *, exclude: Optional[WebSocket] = None,
+    async def broadcast(self, room: str, message: str | bytes,
+                        *, exclude: WebSocket | None = None,
                         skip_slow: bool = False) -> None:
         """Send to every member. send() awaits drain, so one slow client can
         pace the loop; pass skip_slow=True to drop members whose socket is
@@ -334,7 +353,7 @@ class Rooms:
                 self.leave(room, ws)
 
     @staticmethod
-    def _send_nowait(ws: WebSocket, message: Union[str, bytes]) -> None:
+    def _send_nowait(ws: WebSocket, message: str | bytes) -> None:
         if isinstance(message, str):
             payload = message.encode("utf-8")
             opcode = OP_TEXT
