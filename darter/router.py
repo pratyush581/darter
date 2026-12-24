@@ -56,6 +56,14 @@ class Route:
     # Handler call plan, built once at registration by App (see app.py);
     # opaque here so the router does not depend on the app/DI layer.
     call_plan: Any = field(default=None, repr=False, compare=False)
+    # OpenAPI metadata from route options (tags/summary/status_code).
+    tags: list[str] | None = None
+    summary: str | None = None
+    status_code: int | None = None
+    sse: bool = False
+    # Handler has no await and a simple call plan: Rust engine may
+    # drive it synchronously on the tokio thread (no loop wakeup).
+    fast_sync: bool = False
 
     def matches(self, path: str,
                 parts: list[str] | None = None) -> dict[str, str] | None:

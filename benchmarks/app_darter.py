@@ -1,9 +1,10 @@
 """Darter hello-JSON benchmark app. Access log off (default)."""
+import os
 import sys
 
 import darter
 
-app = darter.App()
+app = darter.App(handler_loops=int(os.environ.get('DARTER_HANDLER_LOOPS', '1')))
 
 
 @app.get("/")
@@ -18,6 +19,11 @@ app.health_route("/healthz")
 @app.get("/users/{user_id}")
 async def get_user(user_id: int, limit: int = 10):
     return {"user_id": user_id, "limit": limit}
+
+
+@app.post("/echo")
+async def echo(request):
+    return {"got": await request.json()}
 
 
 if __name__ == "__main__":

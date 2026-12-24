@@ -28,13 +28,19 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 async def load(port: int, path: str, seconds: float,
-               conns: int) -> tuple[float, float, float, int]:
+               conns: int, body: bytes | None = None) -> tuple[float, float, float, int]:
     """Return (req/s, p50 ms, p99 ms, errors)."""
     deadline = time.perf_counter() + seconds
     latencies: list[float] = []
     errors = 0
-    request = (f"GET {path} HTTP/1.1\r\nhost: x\r\n"
-               "connection: keep-alive\r\n\r\n").encode()
+    if body is None:
+        request = (f"GET {path} HTTP/1.1\r\nhost: x\r\n"
+                   "connection: keep-alive\r\n\r\n").encode()
+    else:
+        request = (f"POST {path} HTTP/1.1\r\nhost: x\r\n"
+                   "connection: keep-alive\r\n"
+                   "content-type: application/json\r\n"
+                   f"content-length: {len(body)}\r\n\r\n").encode() + body
 
     async def worker() -> None:
         nonlocal errors
@@ -67,7 +73,7 @@ async def load(port: int, path: str, seconds: float,
                         await reader.readexactly(size + 2)
                 elif length:
                     await reader.readexactly(length)
-                if not head.startswith(b"HTTP/1.1 200"):
+                if not head.startswith((b"HTTP/1.1 200", b"HTTP/1.1 201")):
                     errors += 1
                 latencies.append((time.perf_counter() - start) * 1000)
         except (OSError, asyncio.IncompleteReadError, ValueError):
@@ -100,19 +106,19 @@ def wait_ready(port: int, path: str = "/", timeout: float = 15.0) -> bool:
 
 
 def run_case(name: str, command: list[str], port: int, path: str,
-             seconds: float, conns: int) -> None:
+             seconds: float, conns: int, body: bytes | None = None) -> None:
     env = dict(os.environ, PYTHONPATH=ROOT)
     proc = subprocess.Popen(command, cwd=ROOT, env=env,
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
                             start_new_session=True)
     try:
-        if not wait_ready(port, path if path != "/healthz" else "/healthz"):
+        if not wait_ready(port, "/healthz" if path == "/healthz" else "/"):
             print(f"{name:34} FAILED TO START")
             return
         # Warmup, then measure.
-        asyncio.run(load(port, path, 1.0, conns))
-        rps, p50, p99, errors = asyncio.run(load(port, path, seconds, conns))
+        asyncio.run(load(port, path, 1.0, conns, body))
+        rps, p50, p99, errors = asyncio.run(load(port, path, seconds, conns, body))
         print(f"{name:34} {rps:10,.0f} req/s  p50 {p50:6.2f}ms  "
               f"p99 {p99:6.2f}ms  errors {errors}")
     finally:
@@ -164,8 +170,28 @@ def main() -> None:
           "--port", "18103", "--no-access-log", "--workers", str(cores)],
          18103, "/"),
     ]
+    echo_body = b'{"hello":"world","n":42}'
+    cases += [
+        ("darter POST /echo workers=1",
+         [py, "benchmarks/app_darter.py", "18101", "1"], 18101, "/echo"),
+        ("fastapi POST /echo workers=1",
+         [py, "-m", "uvicorn", "benchmarks.app_fastapi:app",
+          "--port", "18102", "--no-access-log"], 18102, "/echo"),
+        ("litestar POST /echo workers=1",
+         [py, "-m", "uvicorn", "benchmarks.app_litestar:app",
+          "--port", "18103", "--no-access-log"], 18103, "/echo"),
+        ("litestar /users/42 workers=1",
+         [py, "-m", "uvicorn", "benchmarks.app_litestar:app",
+          "--port", "18103", "--no-access-log"], 18103,
+         "/users/42?limit=10"),
+        ("fastapi /users/42 workers=1",
+         [py, "-m", "uvicorn", "benchmarks.app_fastapi:app",
+          "--port", "18102", "--no-access-log"], 18102,
+         "/users/42?limit=10"),
+    ]
     for name, command, port, path in cases:
-        run_case(name, command, port, path, args.seconds, args.conns)
+        run_case(name, command, port, path, args.seconds, args.conns,
+                 echo_body if path == "/echo" else None)
 
 
 if __name__ == "__main__":

@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import time
 import urllib.parse
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from email.utils import formatdate
 from typing import Any, overload
+
+from ._json import dumps as _json_dumps
+from ._json import loads as _json_loads
 
 __all__ = ["HTTPServer", "Headers", "Request", "Response"]
 
@@ -103,6 +105,8 @@ class Request:
         "_body_source",
         "_cookies",
         "_headers",
+        "_multipart_source",
+        "_path_params",
         "_query",
         "_raw_headers",
         "_raw_headers_source",
@@ -110,7 +114,6 @@ class Request:
         "client_addr",
         "method",
         "path",
-        "path_params",
         "raw_query",
         "route_id",
         "route_kwargs",
@@ -128,7 +131,7 @@ class Request:
         self._raw_headers: list[tuple[str, str]] | None = None
         self._raw_headers_source: Any = None
         self.client_addr = client_addr
-        self.path_params: dict[str, Any] = {}
+        self._path_params: dict[str, Any] | None = {}
         self.route_kwargs: dict[str, Any] = {}
         self.route_id: int | None = None
         self.state: dict[str, Any] = {}
@@ -136,6 +139,7 @@ class Request:
         self._body_reader = body_reader
         self._body: bytes | None = body
         self._body_source: Callable[[], bytes] | None = None
+        self._multipart_source: Any = None
         self._query: dict[str, str] | None = None
         self._cookies: dict[str, str] | None = None
         self.app: Any = None
@@ -155,7 +159,7 @@ class Request:
         self._headers = None
         self._raw_headers = None
         self.client_addr = None
-        self.path_params = dict(py_request.params)
+        self._path_params = None  # lazy: dict(py_request.params) on access
         self.route_kwargs = {}
         self.route_id = py_request.route_id
         self.state = {}
@@ -164,12 +168,13 @@ class Request:
         self._body = None
         # Deferred: accessing py_request.body copies it out of Rust.
         self._body_source = lambda: bytes(py_request.body)
-        self._query = dict(py_request.query)
+        self._query = None  # lazy via _raw_headers_source.query
         self._cookies = None
         self.app = None
         self.path = py_request.path
         self.raw_query = py_request.raw_query
         self._raw_headers_source = py_request
+        self._multipart_source = py_request
         return self
 
     @property
@@ -189,12 +194,27 @@ class Request:
         self._headers = value
 
     @property
+    def path_params(self) -> dict[str, Any]:
+        if self._path_params is None:
+            source = self._raw_headers_source
+            self._path_params = dict(source.params) if source is not None else {}
+        return self._path_params
+
+    @path_params.setter
+    def path_params(self, value: dict[str, Any]) -> None:
+        self._path_params = value
+
+    @property
     def query(self) -> dict[str, str]:
         if self._query is None:
-            self._query = {
-                k: v for k, v in urllib.parse.parse_qsl(
-                    self.raw_query, keep_blank_values=True)
-            }
+            source = self._raw_headers_source
+            if source is not None:
+                self._query = dict(source.query)
+            else:
+                self._query = {
+                    k: v for k, v in urllib.parse.parse_qsl(
+                        self.raw_query, keep_blank_values=True)
+                }
         return self._query
 
     @query.setter
@@ -257,7 +277,47 @@ class Request:
         return self.body.decode(encoding)
 
     async def json(self) -> Any:
-        return json.loads(await self.text())
+        return _json_loads(await self.text())
+
+    def parts(self) -> list[Any]:
+        """Parsed multipart parts (name, filename, content_type, data).
+
+        On the Rust engine the body is parsed by the Rust core; on the
+        Python engine by the streaming MultipartParser fed the buffered
+        body. Same result shape either way (parity-tested). Buffered:
+        for very large uploads use stream_body=True + MultipartParser.
+        """
+        if self._multipart_source is not None:
+            return list(self._multipart_source.multipart())
+        from .files import MultipartParser, Part
+
+        content_type = self.content_type or ""
+        boundary = _multipart_boundary(content_type)
+        collected: list[Part] = []
+        current: dict[str, Any] = {}
+
+        def on_part(name: str, filename: str | None,
+                    part_type: str | None) -> None:
+            current.update(name=name, filename=filename,
+                           content_type=part_type, data=bytearray())
+
+        def on_data(chunk: bytes) -> None:
+            current["data"].extend(chunk)
+
+        def on_end() -> None:
+            collected.append(Part(current["name"], current["filename"],
+                                  current["content_type"],
+                                  bytes(current["data"])))
+
+        parser = MultipartParser(boundary, on_part, on_data, on_end)
+        parser.feed(self.body)
+        parser.finish()
+        return collected
+
+    async def multipart(self) -> AsyncIterator[tuple[str, str | None, str | None, bytes]]:
+        """Yield (name, filename, content_type, data) per multipart part."""
+        for part in self.parts():
+            yield part.name, part.filename, part.content_type, part.data
 
     async def form(self) -> dict[str, str]:
         ctype = (self.content_type or "").split(";")[0].strip()
@@ -357,7 +417,7 @@ class Response:
     @classmethod
     def json(cls, data: Any, status: int = 200,
              headers: dict[str, str] | None = None) -> Response:
-        return cls(json.dumps(data).encode(), status=status, headers=headers,
+        return cls(_json_dumps(data), status=status, headers=headers,
                    content_type="application/json")
 
     @classmethod
@@ -674,7 +734,7 @@ class HTTPServer:
     # -- writing -----------------------------------------------------------
     async def _quick_error(self, writer: asyncio.StreamWriter, status: int,
                            message: str) -> None:
-        body = json.dumps({"error": message}).encode()
+        body = _json_dumps({"error": message})
         writer.write(
             f"HTTP/1.1 {status} {REASONS.get(status, '')}\r\n"
             f"Content-Length: {len(body)}\r\n"
@@ -759,3 +819,13 @@ def _http_date() -> str:
     if _DATE_CACHE[0] != now:
         _DATE_CACHE = (now, formatdate(now, usegmt=True))
     return _DATE_CACHE[1]
+
+
+def _multipart_boundary(content_type: str) -> str:
+    if not content_type.lower().startswith("multipart/form-data"):
+        raise ValueError("content-type is not multipart/form-data")
+    for param in content_type.split(";")[1:]:
+        key, _, value = param.partition("=")
+        if key.strip().lower() == "boundary" and value.strip().strip('"'):
+            return value.strip().strip('"')
+    raise ValueError("missing multipart boundary")

@@ -60,6 +60,8 @@ nav:
       - Static fast path: tutorial/static-fast-path.md
       - Workers & scaling: tutorial/workers-scaling.md
   - Concepts & architecture: concepts.md
+  - Docker: docker.md
+  - DX audit vs Litestar: dx-audit.md
   - Benchmarks: benchmarks.md
   - API reference: api.md
   - FAQ & migration: faq.md

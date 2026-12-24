@@ -26,9 +26,18 @@ pub struct ServerConfig {
     pub header_timeout: Duration,
     pub idle_timeout: Duration,
     pub max_connections: usize,
-    /// Load shedding: when the busy count reaches this fraction of
-    /// max_connections, new connections get 503 immediately (tier 1).
+    /// Load shedding tiers, by live connection count:
+    ///   busy <  shed_at * max_connections  -> admit immediately
+    ///   shed_at*max <= busy < max          -> queue up to queue_timeout
+    ///                                         for busy to drop below the
+    ///                                         soft limit (TTL queue);
+    ///                                         max_connections therefore
+    ///                                         caps admitted + queued
+    ///   busy >= max, or queue TTL expires  -> 503 + Retry-After
+    /// Degrade instead of dying; queued connections hold no handler,
+    /// no buffers beyond the socket itself.
     pub shed_at: f64,
+    pub queue_timeout: Duration,
 }
 
 impl Default for ServerConfig {
@@ -39,6 +48,7 @@ impl Default for ServerConfig {
             idle_timeout: Duration::from_secs(65),
             max_connections: 100_000,
             shed_at: 0.95,
+            queue_timeout: Duration::from_secs(2),
         }
     }
 }
@@ -80,7 +90,7 @@ where
     F: std::future::Future<Output = ()> + Send,
 {
     tokio::pin!(shutdown);
-    let busy = Arc::new(AtomicUsize::new(0));
+    let admission = Arc::new(Admission::new(&config));
     let limits = HeadLimits {
         max_line: 16 * 1024,
         max_headers: 128,
@@ -91,26 +101,27 @@ where
             accepted = listener.accept() => accepted?,
             _ = &mut shutdown => return Ok(()),
         };
-        let current = busy.load(Ordering::Relaxed);
-        let shedding = current as f64 >= config.max_connections as f64 * config.shed_at
-            || current >= config.max_connections;
-        if shedding {
-            let mut stream = stream;
-            let _ = stream
-                .write_all(
-                    b"HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
-                )
-                .await;
-            continue;
-        }
-        busy.fetch_add(1, Ordering::Relaxed);
+        // Admission runs in the connection task: queueing one connection
+        // must never block accepting (and shedding) the next.
         let router = router.clone();
         let config = config.clone();
         let limits = limits.clone();
-        let busy = busy.clone();
+        let admission = admission.clone();
         tokio::spawn(async move {
-            let _ = handle_connection(stream, router, config, limits).await;
-            busy.fetch_sub(1, Ordering::Relaxed);
+            let mut stream = stream;
+            match admission.acquire(config.queue_timeout).await {
+                AdmissionOutcome::Admitted => {
+                    let _ = handle_connection(stream, router, config, limits).await;
+                    admission.release();
+                }
+                AdmissionOutcome::Shed => {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nretry-after: 1\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+                        )
+                        .await;
+                }
+            }
         });
     }
 }
@@ -297,4 +308,99 @@ async fn quick_error<W: tokio::io::AsyncWrite + Unpin>(
     );
     writer.write_all(text.as_bytes()).await?;
     writer.flush().await
+}
+
+/// Connection admission: admit / TTL-queue / shed (see ServerConfig).
+pub struct Admission {
+    busy: AtomicUsize,
+    soft_limit: usize,
+    hard_limit: usize,
+    freed: tokio::sync::Notify,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AdmissionOutcome {
+    Admitted,
+    Shed,
+}
+
+impl Admission {
+    pub fn new(config: &ServerConfig) -> Self {
+        Admission {
+            busy: AtomicUsize::new(0),
+            soft_limit: (config.max_connections as f64 * config.shed_at) as usize,
+            hard_limit: config.max_connections,
+            freed: tokio::sync::Notify::new(),
+        }
+    }
+
+    pub fn busy(&self) -> usize {
+        self.busy.load(Ordering::Relaxed)
+    }
+
+    /// 0 = full service, 1 = queueing tier, 2 = shedding tier.
+    pub fn level(&self) -> u8 {
+        let busy = self.busy();
+        if busy >= self.hard_limit {
+            2
+        } else if busy >= self.soft_limit {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn try_admit(&self) -> bool {
+        // CAS so concurrent tasks cannot overshoot the hard limit.
+        let mut current = self.busy.load(Ordering::Relaxed);
+        loop {
+            if current >= self.hard_limit {
+                return false;
+            }
+            match self.busy.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    pub async fn acquire(&self, queue_timeout: Duration) -> AdmissionOutcome {
+        if self.busy() < self.soft_limit && self.try_admit() {
+            return AdmissionOutcome::Admitted;
+        }
+        if self.busy() >= self.hard_limit {
+            return AdmissionOutcome::Shed;
+        }
+        // Queue tier: count ourselves against the hard cap while waiting
+        // for busy to drop below the soft limit, bounded by the TTL.
+        if !self.try_admit() {
+            return AdmissionOutcome::Shed;
+        }
+        let deadline = tokio::time::Instant::now() + queue_timeout;
+        loop {
+            if self.busy() <= self.soft_limit {
+                return AdmissionOutcome::Admitted;
+            }
+            let notified = self.freed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.busy() <= self.soft_limit {
+                return AdmissionOutcome::Admitted;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                self.release();
+                return AdmissionOutcome::Shed;
+            }
+        }
+    }
+
+    pub fn release(&self) {
+        self.busy.fetch_sub(1, Ordering::Relaxed);
+        self.freed.notify_waiters();
+    }
 }

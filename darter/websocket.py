@@ -13,9 +13,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
-import json
 import struct
 from typing import Any
+
+from ._json import dumps as _json_dumps
 
 __all__ = ["Rooms", "WebSocket", "websocket_accept_key"]
 
@@ -122,7 +123,7 @@ class WebSocket:
             await self._write_frame(OP_BINARY, data)
 
     async def send_json(self, data: Any) -> None:
-        await self.send(json.dumps(data))
+        await self.send(_json_dumps(data).decode())
 
     async def ping(self, data: bytes = b"") -> None:
         if self.state == "open":

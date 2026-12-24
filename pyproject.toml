@@ -24,6 +24,8 @@ classifiers = [
 dependencies = [
     # tomllib is stdlib from 3.11; TOML config on 3.10 needs tomli.
     "tomli>=2; python_version < '3.11'",
+    # Hot-path JSON (darter._json); stdlib fallback if unavailable.
+    "msgspec>=0.18",
 ]
 
 [project.optional-dependencies]

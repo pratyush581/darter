@@ -87,7 +87,7 @@ doesn't. Opt in with `App(access_log=True)`, sample with
 
 ## What's deliberately not here (yet)
 
-OpenAPI generation, body-model validation, CORS/auth middleware, TLS,
+CORS/auth middleware, TLS,
 HTTP/2, io_uring, durable session backends, wildcard routes, multi-value
 query params. Some are roadmap, some are "use a reverse proxy". The full
 accounting with evidence: [Status](status.md).

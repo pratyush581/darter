@@ -1,9 +1,10 @@
 # Darter status — shipped vs partial vs planned
 
 Honest state of the code, checked against the README's claims. This is a
-snapshot of `main` at `9ed6265` (merge of PR #1) plus the Phase 2 branch
-`feat/rust-hotpath-workers` (route-id dispatch, Rust SO_REUSEPORT workers,
-Rust static fast path, trie routers, vectored write/cached Date, abi3).
+snapshot through Phase 3 (`feat/phase3-perf` on main `30de563`): msgspec
+JSON, sync-drive no-await handlers, one tokio thread/worker, Rust
+SSE/multipart on the App path, WS split halves, admission tiers,
+OpenAPI 3.1 + Swagger/ReDoc, body-model validation, sync TestClient.
 Phase 2 items were verified by cargo/pytest suites and a same-box benchmark
 run (see `benchmarks/README.md`); the rest is code inspection: "shipped" below means the code path exists in
 the tree and is reachable through the public API, with test coverage noted
@@ -24,9 +25,9 @@ Labels:
 |---|---|---|
 | Rust HTTP/1.1 core | Shipped (buffered bodies) | `crates/darter-core/src/http1.rs`, `server.rs`, `types.rs` |
 | Rust router | Shipped (static hash map + segment trie; route-id dispatch, no double routing) | `crates/darter-core/src/router.rs`, `darter/app.py` (`_rust_entry`) |
-| Rust websockets | Partial (framing shipped; Python facade gap) | `crates/darter-core/src/ws.rs`, `crates/darter-py/src/lib.rs`, `darter/app.py` (`WsFacade`) |
-| Rust SSE | Partial (formatter only) | `crates/darter-core/src/sse.rs` |
-| Rust multipart | Partial (buffered parser; not on the App hot path) | `crates/darter-core/src/multipart.rs`, `crates/darter-py/src/lib.rs` (`PyRequest.multipart`) |
+| Rust websockets | Shipped (split reader/writer halves; send never blocks on recv) | `crates/darter-core/src/ws.rs`, `crates/darter-py/src/lib.rs`, `darter/app.py` (`WsFacade`) |
+| Rust SSE | Shipped (Rust formatting on both engines when wheel present; Python fallback) | `crates/darter-core/src/sse.rs` |
+| Rust multipart | Shipped buffered (upload guard + Request.parts()/multipart() parse in Rust; parity-tested) | `crates/darter-core/src/multipart.rs`, `crates/darter-py/src/lib.rs` (`PyRequest.multipart`) |
 | PyO3 bridge | Shipped for HTTP + streaming responses; partial overall | `crates/darter-py/src/lib.rs` |
 | Python fallback engine | Shipped (reference implementation) | `darter/http.py`, `darter/websocket.py`, `darter/router.py` |
 | WS pause / rooms / resume | Shipped on Python engine; partial on Rust | `darter/websocket.py`, `darter/app.py`, `darter/sessions.py`, `examples/chat.py` |
@@ -37,14 +38,14 @@ Labels:
 | DI scopes / lazy / overrides | Shipped, narrow (no nested deps, no teardown) | `darter/di.py`, `darter/app.py` |
 | Middleware / errors | Shipped for HTTP; not for websockets | `darter/app.py`, `darter/errors.py` |
 | spawn / schedule / retry / circuit / upstream | Shipped (Python only, not top-level exports) | `darter/runtime.py`, `darter/app.py` |
-| Load shedding | Partial (one hard tier + an advisory level flag) | `darter/runtime.py` (`Shedder`), `crates/darter-core/src/server.rs` |
+| Load shedding | Shipped tiers admit/TTL-queue/503+Retry-After, proof run recorded | `darter/runtime.py` (`Shedder`), `crates/darter-core/src/server.rs` |
 | SO_REUSEPORT workers | Shipped both engines (fork workers; per-worker state) | `darter/app.py` (`App.run`), `darter/http.py` |
 | io_uring | Not started | mention only in `README.md` |
 | TLS / HTTP2 (server) | Not started | no code in `crates/` or `darter/`; client TLS only in `darter/runtime.py` (`Upstream`) |
 | sendfile | Not started | `darter/files.py` reads via `asyncio.to_thread` |
 | Session backends | Partial (in-memory + persist hook; no real backend) | `darter/sessions.py` |
 | Benchmarks | Shipped harness + recorded same-box results (client-bound; see README) | `benchmarks/` |
-| 500K–1M connections | Not demonstrated | defaults cap at 100K (`crates/darter-core/src/server.rs`, `darter/runtime.py`) |
+| 500K–1M connections | Not demonstrated | 2,000 idle conns measured at 6.6 KB/conn RSS; defaults cap at 100K |
 | abi3 wheel | Shipped config (`abi3-py310`; one CI platform, no publish step) | `crates/darter-py/Cargo.toml`, `crates/darter-py/pyproject.toml`, `.github/workflows/ci.yml` |
 
 ## Rust core
@@ -565,3 +566,25 @@ with a Python client measuring it.
   goes (buffered bodies, bridge wired, io_uring next, connection numbers
   unproven); this document adds the gaps it does not mention, notably the
   Rust websocket facade, double routing, and engine divergences.
+
+
+## Phase 3 additions
+
+- **JSON**: msgspec hot path (`darter/_json.py`), stdlib fallback
+  (`DARTER_JSON=stdlib` or missing dep); declared in both pyprojects.
+- **Handler execution**: no-await handlers driven synchronously on the
+  tokio thread; awaiting handlers round-robin across `handler_loops`
+  background loops (default 1 — measured worse at 2/4, GIL contention).
+  One tokio thread per worker process by default
+  (`DARTER_TOKIO_WORKERS` to override).
+- **OpenAPI**: 3.1 generated from routes at `/openapi.json`, Swagger UI
+  at `/docs`, ReDoc at `/redoc`, on by default (`App(docs=False)` off,
+  title/version/description/paths configurable). Websockets excluded,
+  static/health included. Schema generation only for bodies without a
+  model parameter; model parameters are also validated (422).
+- **Body validation**: dataclass/TypedDict/pydantic/msgspec Struct
+  handler parameter = validated JSON body, 422 with readable message.
+- **DX**: `Depends(factory)` shorthand, `darter.testing.TestClient`
+  sync client. Audit vs Litestar: `docs/dx-audit.md`.
+- **Load shedding proof**: `benchmarks/load_shed.py`, recorded in
+  `benchmarks/README.md` (tiers + 6.6 KB/conn at 2,000 idle conns).

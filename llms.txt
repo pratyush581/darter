@@ -47,8 +47,9 @@ app.run("127.0.0.1", 8000)            # blocking; workers=N for SO_REUSEPORT pro
   `name=None`. Reverse: `app.router.url_for(name, **params)` (no app.url_for).
 - Handler params: path capture -> Request injection -> DI marker ->
   provider-by-type -> query -> default -> 400. `int/float/bool/str`
-  annotation conversion for path+query. No header/cookie/body injection,
-  no body-model validation. Sync or async handlers.
+  annotation conversion for path+query. No header/cookie injection;
+  dataclass/TypedDict/pydantic/msgspec body params are validated (422).
+  Sync or async handlers. OpenAPI 3.1 + Swagger at /docs (docs=False off).
 - Returns: dict/list=JSON 200, str=text, bytes=octet-stream, None=204,
   `(status, payload)` tuple, async generator=SSE stream, Response as-is.
 - Request: `method, path, version, raw_query, path_params, route_id, state,
@@ -125,9 +126,15 @@ app.run("127.0.0.1", 8000)            # blocking; workers=N for SO_REUSEPORT pro
 - `kind, data = await ws.receive()` -> ValueError on close (3-tuple).
 - `from darter import retry` -> ImportError; it is darter.runtime.retry.
   Same: CircuitBreaker/Upstream/run_blocking/SessionStore/Logger/Headers.
-- Expecting FastAPI parity: NO OpenAPI, body validation, CORS, on_shutdown,
+- Expecting FastAPI parity: OpenAPI/Swagger + body-model validation exist;
+  NO CORS, on_shutdown,
   app.url_for, APIRouter, wildcard routes, {id:int} converters, multi-value
   query, header/cookie/body param injection, delete_cookie.
+- Logging: app.logger JSON lines (queue-backed), log_format='pretty',
+  DARTER_LOG_LEVEL (per-module ok)/DARTER_LOG_FORMAT env; bind fields with
+  logger.bind_context(user_id=..) or `with logger.context(..):` — carried
+  through handler/DI/spawn + auto request_id. darter.logs.get_logger for
+  stdlib. Docker: examples/Dockerfile + compose, docs/docker.md.
 - `await request.json()` on invalid JSON -> 500 unless you catch
   json.JSONDecodeError. `request.body` is a sync property, not awaitable.
 - `resp.stream(...)` fails (instance attr shadows classmethod);

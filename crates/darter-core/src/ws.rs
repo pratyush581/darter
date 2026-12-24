@@ -174,119 +174,129 @@ mod sha1_compat {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WsState {
     Open,
     Closed,
 }
 
-pub struct WebSocket<R, W> {
-    reader: R,
-    writer: W,
-    /// Bytes already read from the socket before the upgrade (frames that
-    /// arrived in the same segment as the HTTP head), consumed before any
-    /// further socket reads.
-    pending: Vec<u8>,
-    pending_pos: usize,
-    pub state: WsState,
-    pub close_code: Option<u16>,
-    pub max_message: usize,
-    /// Flow control: while false, recv() blocks and nothing is read from the
-    /// socket, so the client's TCP stack backs up. send() still works.
+// ---------------------------------------------------------------------------
+// Split halves: recv() must never block send()/pause().
+//
+// The bridge previously held one Mutex<WebSocket> across the blocking
+// recv(), so a handler awaiting receive() stalled concurrent senders
+// (broadcasts, pause) until a message arrived. Now the reader half owns
+// the read side, the writer half is a cheap clone around a mutex that is
+// only held for one frame write, and pause is a watch channel — no lock
+// at all. The reader holds a writer clone to answer pings / echo close.
+// ---------------------------------------------------------------------------
+
+struct WsShared {
+    state: std::sync::Mutex<(WsState, Option<u16>)>,
     readable_tx: tokio::sync::watch::Sender<bool>,
-    readable_rx: tokio::sync::watch::Receiver<bool>,
 }
 
-impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> WebSocket<R, W> {
-    pub fn new(reader: R, writer: W) -> Self {
-        Self::with_pending(reader, writer, Vec::new())
+impl WsShared {
+    fn is_open(&self) -> bool {
+        self.state.lock().unwrap().0 == WsState::Open
     }
-
-    /// Like `new`, but `pending` holds bytes already read past the upgrade
-    /// head; they are consumed before reading from `reader` again.
-    pub fn with_pending(reader: R, writer: W, pending: Vec<u8>) -> Self {
-        let (readable_tx, readable_rx) = tokio::sync::watch::channel(true);
-        WebSocket {
-            reader,
-            writer,
-            pending,
-            pending_pos: 0,
-            state: WsState::Closed,
-            close_code: None,
-            max_message: 16 * 1024 * 1024,
-            readable_tx,
-            readable_rx,
+    fn set_closed(&self, code: Option<u16>) {
+        let mut guard = self.state.lock().unwrap();
+        guard.0 = WsState::Closed;
+        if code.is_some() {
+            guard.1 = code;
         }
     }
+}
 
-    /// Performs the 101 handshake using the request's headers.
-    pub async fn accept(mut self, request: &Request) -> Result<Self, WsError> {
-        let key = request
-            .header("sec-websocket-key")
-            .ok_or(WsError::Protocol("missing Sec-WebSocket-Key"))?;
-        let accept = accept_key(key);
-        let mut response = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-accept: {accept}\r\n"
-        );
-        // echo a chosen subprotocol if offered
-        if let Some((_, protocols)) = request
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-protocol"))
-        {
-            if let Some(first) = protocols.split(',').next() {
-                let chosen = first.trim();
-                if !chosen.is_empty() {
-                    response.push_str(&format!("sec-websocket-protocol: {chosen}\r\n"));
-                }
-            }
-        }
-        response.push_str("\r\n");
-        self.writer.write_all(response.as_bytes()).await?;
-        self.writer.flush().await?;
-        self.state = WsState::Open;
-        Ok(self)
+/// Write half: clone freely; the inner mutex is held for one frame only.
+pub struct WsWriter<W> {
+    inner: std::sync::Arc<tokio::sync::Mutex<W>>,
+    shared: std::sync::Arc<WsShared>,
+}
+
+impl<W> Clone for WsWriter<W> {
+    fn clone(&self) -> Self {
+        WsWriter { inner: self.inner.clone(), shared: self.shared.clone() }
     }
+}
 
-    pub fn pause(&mut self) {
-        let _ = self.readable_tx.send(false);
+impl<W: AsyncWrite + Unpin> WsWriter<W> {
+    pub fn pause(&self) {
+        let _ = self.shared.readable_tx.send(false);
     }
-
-    pub fn unpause(&mut self) {
-        let _ = self.readable_tx.send(true);
+    pub fn unpause(&self) {
+        let _ = self.shared.readable_tx.send(true);
     }
-
-    pub async fn send_text(&mut self, text: &str) -> Result<(), WsError> {
+    pub async fn send_text(&self, text: &str) -> Result<(), WsError> {
         self.send_frame(OP_TEXT, text.as_bytes()).await
     }
-
-    pub async fn send_binary(&mut self, data: &[u8]) -> Result<(), WsError> {
+    pub async fn send_binary(&self, data: &[u8]) -> Result<(), WsError> {
         self.send_frame(OP_BINARY, data).await
     }
-
-    pub async fn send_json(&mut self, value: &str) -> Result<(), WsError> {
+    pub async fn send_json(&self, value: &str) -> Result<(), WsError> {
         self.send_frame(OP_TEXT, value.as_bytes()).await
     }
-
-    pub async fn send_ping(&mut self, data: &[u8]) -> Result<(), WsError> {
+    pub async fn send_ping(&self, data: &[u8]) -> Result<(), WsError> {
         self.send_frame(OP_PING, data).await
     }
-
-    pub async fn send_pong(&mut self, data: &[u8]) -> Result<(), WsError> {
+    pub async fn send_pong(&self, data: &[u8]) -> Result<(), WsError> {
         self.send_frame(OP_PONG, data).await
     }
-
-    pub async fn close(&mut self, code: u16, reason: &str) -> Result<(), WsError> {
-        if self.state == WsState::Closed {
+    pub async fn close(&self, code: u16, reason: &str) -> Result<(), WsError> {
+        if !self.shared.is_open() {
             return Ok(());
         }
         let mut payload = Vec::with_capacity(2 + reason.len());
         payload.extend_from_slice(&code.to_be_bytes());
         payload.extend_from_slice(reason.as_bytes());
-        self.send_frame(OP_CLOSE, &payload).await?;
-        self.state = WsState::Closed;
-        self.close_code = Some(code);
+        let result = self.send_frame(OP_CLOSE, &payload).await;
+        self.shared.set_closed(Some(code));
+        result
+    }
+    async fn send_frame(&self, opcode: u8, payload: &[u8]) -> Result<(), WsError> {
+        if !self.shared.is_open() && opcode != OP_CLOSE {
+            return Err(WsError::Closed);
+        }
+        let mut frame = Vec::with_capacity(payload.len() + 10);
+        frame.push(0x80 | opcode);
+        let length = payload.len();
+        if length < 126 {
+            frame.push(length as u8);
+        } else if length < 65536 {
+            frame.push(126);
+            frame.extend_from_slice(&(length as u16).to_be_bytes());
+        } else {
+            frame.push(127);
+            frame.extend_from_slice(&(length as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(payload);
+        let mut writer = self.inner.lock().await;
+        writer.write_all(&frame).await?;
+        writer.flush().await?;
         Ok(())
+    }
+}
+
+/// Read half: owns the socket read side; `recv` blocks only itself.
+pub struct WsReader<R, W> {
+    reader: R,
+    pending: Vec<u8>,
+    pending_pos: usize,
+    readable_rx: tokio::sync::watch::Receiver<bool>,
+    writer: WsWriter<W>,
+    pub max_message: usize,
+}
+
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> WsReader<R, W> {
+    pub fn pause(&self) {
+        self.writer.pause();
+    }
+    pub fn unpause(&self) {
+        self.writer.unpause();
+    }
+    pub fn writer(&self) -> WsWriter<W> {
+        self.writer.clone()
     }
 
     /// Next message. Pings are answered automatically and never returned.
@@ -305,7 +315,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> WebSocket<R, W> {
             match frame_op {
                 OP_TEXT | OP_BINARY => {
                     if started {
-                        self.close(PROTOCOL_ERROR, "unexpected new frame").await?;
+                        self.writer.close(PROTOCOL_ERROR, "unexpected new frame").await?;
                         return Err(WsError::Protocol("unexpected new frame"));
                     }
                     opcode = frame_op;
@@ -313,33 +323,32 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> WebSocket<R, W> {
                 }
                 OP_CONT => {
                     if !started {
-                        self.close(PROTOCOL_ERROR, "continuation without start").await?;
+                        self.writer.close(PROTOCOL_ERROR, "continuation without start").await?;
                         return Err(WsError::Protocol("continuation without start"));
                     }
                 }
                 OP_PING => {
-                    self.send_pong(&payload).await?;
+                    self.writer.send_pong(&payload).await?;
                     continue;
                 }
                 OP_PONG => return Ok(Message::Pong(payload)),
                 OP_CLOSE => {
                     let (code, reason) = parse_close(&payload);
-                    if self.state != WsState::Closed {
+                    if self.writer.shared.is_open() {
                         let mut echo = Vec::with_capacity(2);
                         echo.extend_from_slice(&code.to_be_bytes());
-                        let _ = self.send_frame(OP_CLOSE, &echo).await;
+                        let _ = self.writer.send_frame(OP_CLOSE, &echo).await;
                     }
-                    self.state = WsState::Closed;
-                    self.close_code = Some(code);
+                    self.writer.shared.set_closed(Some(code));
                     return Ok(Message::Close(code, reason));
                 }
                 _ => {
-                    self.close(PROTOCOL_ERROR, "unknown opcode").await?;
+                    self.writer.close(PROTOCOL_ERROR, "unknown opcode").await?;
                     return Err(WsError::Protocol("unknown opcode"));
                 }
             }
             if buffer.len() + payload.len() > self.max_message {
-                self.close(MESSAGE_TOO_BIG, "message too big").await?;
+                self.writer.close(MESSAGE_TOO_BIG, "message too big").await?;
                 return Err(WsError::Protocol("message too big"));
             }
             buffer.extend_from_slice(&payload);
@@ -348,7 +357,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> WebSocket<R, W> {
                     OP_TEXT => match String::from_utf8(buffer) {
                         Ok(text) => Ok(Message::Text(text)),
                         Err(_) => {
-                            self.close(PROTOCOL_ERROR, "invalid utf-8").await?;
+                            self.writer.close(PROTOCOL_ERROR, "invalid utf-8").await?;
                             Err(WsError::Protocol("invalid utf-8"))
                         }
                     },
@@ -356,30 +365,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> WebSocket<R, W> {
                 };
             }
         }
-    }
-
-    async fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), WsError> {
-        if self.state != WsState::Open && opcode != OP_CLOSE {
-            return Err(WsError::Closed);
-        }
-        let mut header = Vec::with_capacity(10);
-        header.push(0x80 | opcode);
-        let length = payload.len();
-        if length < 126 {
-            header.push(length as u8);
-        } else if length < 65536 {
-            header.push(126);
-            header.extend_from_slice(&(length as u16).to_be_bytes());
-        } else {
-            header.push(127);
-            header.extend_from_slice(&(length as u64).to_be_bytes());
-        }
-        self.writer.write_all(&header).await?;
-        if !payload.is_empty() {
-            self.writer.write_all(payload).await?;
-        }
-        self.writer.flush().await?;
-        Ok(())
     }
 
     async fn read_frame(&mut self) -> Result<(bool, u8, Vec<u8>), WsError> {
@@ -421,7 +406,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> WebSocket<R, W> {
         Ok((fin, opcode, payload))
     }
 
-    /// Fills `out` exactly, draining any pending pre-upgrade bytes first.
     async fn read_exact_buf(&mut self, out: &mut [u8]) -> io::Result<()> {
         let mut filled = 0;
         if self.pending_pos < self.pending.len() && !out.is_empty() {
@@ -438,6 +422,102 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> WebSocket<R, W> {
             self.reader.read_exact(&mut out[filled..]).await?;
         }
         Ok(())
+    }
+}
+
+pub struct WebSocket<R, W> {
+    reader: WsReader<R, W>,
+    writer: WsWriter<W>,
+}
+
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> WebSocket<R, W> {
+    pub fn new(reader: R, writer: W) -> Self {
+        Self::with_pending(reader, writer, Vec::new())
+    }
+
+    pub fn with_pending(reader: R, writer: W, pending: Vec<u8>) -> Self {
+        let (readable_tx, readable_rx) = tokio::sync::watch::channel(true);
+        let shared = std::sync::Arc::new(WsShared {
+            state: std::sync::Mutex::new((WsState::Closed, None)),
+            readable_tx,
+        });
+        let writer = WsWriter {
+            inner: std::sync::Arc::new(tokio::sync::Mutex::new(writer)),
+            shared,
+        };
+        let reader = WsReader {
+            reader,
+            pending,
+            pending_pos: 0,
+            readable_rx,
+            writer: writer.clone(),
+            max_message: 16 * 1024 * 1024,
+        };
+        WebSocket { reader, writer }
+    }
+
+    /// Performs the 101 handshake using the request's headers.
+    pub async fn accept(self, request: &Request) -> Result<Self, WsError> {
+        let key = request
+            .header("sec-websocket-key")
+            .ok_or(WsError::Protocol("missing Sec-WebSocket-Key"))?;
+        let accept = accept_key(key);
+        let mut response = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-accept: {accept}\r\n"
+        );
+        if let Some((_, protocols)) = request
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-protocol"))
+        {
+            if let Some(first) = protocols.split(',').next() {
+                let chosen = first.trim();
+                if !chosen.is_empty() {
+                    response.push_str(&format!("sec-websocket-protocol: {chosen}\r\n"));
+                }
+            }
+        }
+        response.push_str("\r\n");
+        {
+            let mut writer = self.writer.inner.lock().await;
+            writer.write_all(response.as_bytes()).await?;
+            writer.flush().await?;
+        }
+        self.writer.shared.state.lock().unwrap().0 = WsState::Open;
+        Ok(self)
+    }
+
+    /// Split into independently usable halves (see module note above).
+    pub fn split(self) -> (WsReader<R, W>, WsWriter<W>) {
+        (self.reader, self.writer)
+    }
+
+    pub fn pause(&self) {
+        self.writer.pause();
+    }
+    pub fn unpause(&self) {
+        self.writer.unpause();
+    }
+    pub async fn send_text(&self, text: &str) -> Result<(), WsError> {
+        self.writer.send_text(text).await
+    }
+    pub async fn send_binary(&self, data: &[u8]) -> Result<(), WsError> {
+        self.writer.send_binary(data).await
+    }
+    pub async fn send_json(&self, value: &str) -> Result<(), WsError> {
+        self.writer.send_json(value).await
+    }
+    pub async fn send_ping(&self, data: &[u8]) -> Result<(), WsError> {
+        self.writer.send_ping(data).await
+    }
+    pub async fn send_pong(&self, data: &[u8]) -> Result<(), WsError> {
+        self.writer.send_pong(data).await
+    }
+    pub async fn close(&self, code: u16, reason: &str) -> Result<(), WsError> {
+        self.writer.close(code, reason).await
+    }
+    pub async fn recv(&mut self) -> Result<Message, WsError> {
+        self.reader.recv().await
     }
 }
 

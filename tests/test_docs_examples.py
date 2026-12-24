@@ -146,7 +146,7 @@ async def test_websocket_echo_close_tuple() -> None:
     async with TestClient(app) as client:
         ws = await client.websocket("/ws/demo")
         await ws.send_text("hi")
-        assert '"echo": "hi"' in await ws.recv_text()
+        assert '"echo":"hi"' in await ws.recv_text()
         await ws.close()
 
 

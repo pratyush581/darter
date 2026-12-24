@@ -9,6 +9,8 @@
   ranges, content-disposition
 - DI: type-hint driven, param-level, scoped, test-overridable
 - Config: YAML / TOML / JSON, env overrides, typed access (cfg.db.url)
+- OpenAPI 3.1 + Swagger UI/ReDoc generated from routes (/docs, on by default)
+- Body-model validation: annotate a dataclass/TypedDict/Struct parameter
 
 The HTTP/routing/websocket/SSE/multipart hot path lives in Rust
 (`darter._core`, built with maturin); when the wheel is not installed, Darter
@@ -28,6 +30,7 @@ from .errors import (
     ServiceUnavailable,
     Unauthorized,
     UnsupportedMediaType,
+    ValidationError,
 )
 from .files import parse_size, send_file, validate_type
 from .http import Request, Response
@@ -53,6 +56,7 @@ __all__ = [
     "ServiceUnavailable",
     "Unauthorized",
     "UnsupportedMediaType",
+    "ValidationError",
     "apply_env_overrides",
     "load_config",
     "parse_size",

@@ -158,30 +158,38 @@ class Scheduler:
 
 
 class Shedder:
-    """Tiered load shedding: the server sheds new connections (503) at tier 1;
-    handlers read `app.shedder.level` to degrade further (full -> SSE-only ->
-    polling)."""
+    """Tiered load shedding (Python engine; the Rust core implements the
+    same tiers in Admission): admit below soft_limit, degraded/queueing
+    tier from soft_limit to hard_limit, shed (503) at hard_limit.
+    Handlers read `app.shedder.level` to degrade further (full ->
+    SSE-only -> polling)."""
 
     def __init__(self, soft_limit: int = 50_000, hard_limit: int = 100_000) -> None:
         self.soft_limit = soft_limit
         self.hard_limit = hard_limit
         self._busy = 0
-        self.level = 0  # 0 full, 1 degraded, 2 minimal
+
+    @property
+    def level(self) -> int:
+        """0 full, 1 degraded (queueing tier), 2 minimal (shedding)."""
+        if self._busy >= self.hard_limit:
+            return 2
+        if self._busy >= self.soft_limit:
+            return 1
+        return 0
+
+    @property
+    def busy(self) -> int:
+        return self._busy
 
     def admit(self) -> bool:
         if self._busy >= self.hard_limit:
             return False
         self._busy += 1
-        if self._busy >= self.soft_limit:
-            self.level = 1
-        if self._busy >= int(self.hard_limit * 0.9):
-            self.level = 2
         return True
 
     def release(self) -> None:
         self._busy = max(0, self._busy - 1)
-        if self._busy < int(self.hard_limit * 0.9):
-            self.level = 2 if self._busy >= self.soft_limit else 0
 
 
 class _UpstreamBodyReader:
