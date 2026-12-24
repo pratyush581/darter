@@ -6,6 +6,29 @@ Load shedding protects the app when traffic exceeds what it can handle, by refus
 !!! tip "What this means"
     `app.run(..., workers=4)` is the whole scaling story: four processes, one port, the kernel spreads connections between them. The catch is that nothing is shared between those processes — plan state accordingly.
 
+## How do I…? (the short answers)
+
+| Question | Answer |
+|---|---|
+| Use more than one CPU core? | `app.run("0.0.0.0", 8000, workers=4)` — one worker process per core is the starting point |
+| How many workers? | Start at core count for CPU-bound handlers; fewer for I/O-bound. Measure — each worker duplicates pools/caches/jobs |
+| Embed Darter in my own asyncio program / tests? | `server = await app.serve("127.0.0.1", 0)`, you own shutdown |
+| Share state between workers (rooms, sessions, cache)? | You can't in-process: use Redis/your database, or run one worker. See the per-worker table below |
+| Shed load instead of collapsing under a flood? | The shedder refuses connections past a hard limit (Python engine) — [load shedding](#load-shedding) |
+
+```mermaid
+flowchart TD
+    C[Clients] --> K[Kernel: SO_REUSEPORT<br/>spreads new connections]
+    K --> W1[Worker 1<br/>own rooms, sessions,<br/>DI, scheduler]
+    K --> W2[Worker 2<br/>own rooms, sessions,<br/>DI, scheduler]
+    K --> W3[Worker 3<br/>own rooms, sessions,<br/>DI, scheduler]
+```
+
+Jargon, once: the *GIL* is CPython's lock that lets only one thread run
+Python bytecode at a time, so one process ≈ one core of handler CPU no
+matter how many threads. Worker *processes* are how Python web frameworks
+use the other cores; the price is shared-nothing state.
+
 ## Running with workers
 
 ```python
@@ -79,7 +102,7 @@ await server.wait_closed()
 
 - `app.has_rust_core()` tells you whether the Rust wheel is importable; `app.run()` uses it when present, `app.serve()` never does. Behaviour differences that matter — shedding, broadcast `skip_slow`, per-connection cost — are called out on their own pages.
 - The access log is off by default and, when enabled, is per worker; aggregate logs centrally if you need one stream. Static routes and 404/405s never produce access lines.
-- There is no `on_shutdown`/lifespan hook. `app.on_start` hooks run per worker at startup; cleanup on exit is the operating system's job, so design for abrupt worker death.
+- Lifespan (`App(lifespan=...)`), `@app.on_startup` and `@app.on_shutdown` hooks run **per worker process**, around the built-in SIGTERM/SIGINT graceful drain (readiness flips, in-flight requests finish — see [Battle-ready](battle-ready.md#graceful-shutdown-drain) and [Modern apps](modern-apps.md#lifespan-startup-shutdown)). Still design for abrupt worker death (`SIGKILL` happens): hooks are not a durability guarantee.
 
 ## Common mistakes
 

@@ -1,5 +1,12 @@
 """Automatic OpenAPI 3.1 schema generation + Swagger UI / ReDoc pages.
 
+Security schemes declared with app.add_security_scheme land in
+components.securitySchemes (Swagger UI Authorize button); per-route
+security= and App(security=) land on operations / the document root.
+Header()/Cookie()/Query() parameters appear with their real location.
+Error responses use the RFC 7807 Problem schema
+(application/problem+json) unless problem_details=False.
+
 Generated from the route table at serve time: paths, methods, path and
 query parameters (types from handler annotations), request-body schema
 where inferable (dataclass / TypedDict / pydantic / msgspec Struct
@@ -183,19 +190,53 @@ def _operation_id(method: str, path: str, handler: Any,
 
 def generate_openapi(app: Any) -> dict[str, Any]:
     """OpenAPI 3.1 document for an App's current route table."""
-    components: dict[str, Any] = {
-        "Error": {
-            "type": "object",
-            "properties": {"error": {"type": "string"}},
-            "required": ["error"],
+    problem = getattr(app, "problem_details", True)
+    if problem:
+        components: dict[str, Any] = {
+            "Problem": {
+                "type": "object",
+                "properties": {
+                    "type": {"type": "string"},
+                    "title": {"type": "string"},
+                    "status": {"type": "integer"},
+                    "detail": {"type": "string"},
+                    "instance": {"type": "string"},
+                    "error": {"type": "string"},
+                    "errors": {"type": "array", "items": {
+                        "type": "object",
+                        "properties": {
+                            "loc": {"type": "array",
+                                    "items": {"type": "string"}},
+                            "msg": {"type": "string"},
+                            "type": {"type": "string"},
+                        },
+                    }},
+                },
+                "required": ["type", "title", "status"],
+            }
         }
-    }
+        error_content = {"application/problem+json": {
+            "schema": {"$ref": "#/components/schemas/Problem"}}}
+    else:
+        components = {
+            "Error": {
+                "type": "object",
+                "properties": {"error": {"type": "string"}},
+                "required": ["error"],
+            }
+        }
+        error_content = {"application/json": {
+            "schema": {"$ref": "#/components/schemas/Error"}}}
     paths: dict[str, Any] = {}
     seen_ids: set[str] = set()
-    skip_paths = {app.openapi_path, app.docs_path, app.redoc_path}
+    prefix = getattr(app, "prefix", "") or ""
+    skip_paths = {prefix + path for path in
+                  (app.openapi_path, app.docs_path, app.redoc_path) if path}
     for route in app.router.routes:
         if route.websocket or route.path in skip_paths:
             continue
+        if route.name in ("__cors_options__", "__prefix_root_alias__"):
+            continue  # framework plumbing, not API surface
         handler = route.handler
         plan = route.call_plan or ()
         by_name = {param.name: param for param in plan}
@@ -220,7 +261,30 @@ def generate_openapi(app: Any) -> dict[str, Any]:
                 "schema": schema_for(annotation, components) or {"type": "string"},
             })
         request_body: dict[str, Any] | None = None
+        has_validation = False
         for param in plan:
+            if param.param_marker is not None:
+                marker = param.param_marker
+                annotation = annotation_of(param)
+                schema = schema_for(annotation, components) \
+                    or {"type": "string"}
+                marker_entry: dict[str, Any] = {
+                    "name": marker.wire_name(param.name),
+                    "in": marker.source,
+                    "required": marker.required
+                    and not _allows_none(annotation)
+                    and (param.default is inspect.Parameter.empty
+                         or param.default is marker),
+                    "schema": schema,
+                }
+                if not marker.required and isinstance(
+                        marker.default, (str, int, float, bool)):
+                    marker_entry["schema"] = {**schema, "default": marker.default}
+                if marker.description:
+                    marker_entry["description"] = marker.description
+                parameters.append(marker_entry)
+                has_validation = True
+                continue
             if param.name in route.params or param.is_request \
                     or param.marker is not None:
                 continue
@@ -228,6 +292,7 @@ def generate_openapi(app: Any) -> dict[str, Any]:
             if isinstance(annotation, type) and app.providers.knows(annotation):
                 continue
             if _is_model_type(annotation) or param.name in _BODY_NAMES:
+                has_validation = True
                 schema = schema_for(annotation, components) \
                     or {"type": "object"}
                 request_body = {
@@ -283,10 +348,14 @@ def generate_openapi(app: Any) -> dict[str, Any]:
                 "content": {"application/json": {
                     "schema": response_schema or {"type": "object"}}},
             }}
+        if has_validation:
+            responses["422"] = {
+                "description": "Validation Error",
+                "content": error_content,
+            }
         responses["default"] = {
             "description": "Error",
-            "content": {"application/json": {
-                "schema": {"$ref": "#/components/schemas/Error"}}},
+            "content": error_content,
         }
         operation: dict[str, Any] = {
             "operationId": _operation_id(route.method, route.path,
@@ -301,17 +370,47 @@ def generate_openapi(app: Any) -> dict[str, Any]:
             operation["parameters"] = parameters
         if request_body is not None:
             operation["requestBody"] = request_body
-        paths.setdefault(route.path, {})[route.method.lower()] = operation
+        route_security = _security_requirement(
+            getattr(route, "security", None))
+        if route_security:
+            operation["security"] = route_security
+        # Schema paths stay relative to the mount; servers carries
+        # the prefix (see App(prefix=...)).
+        schema_path = route.path
+        if prefix and schema_path.startswith(prefix):
+            schema_path = schema_path[len(prefix):] or "/"
+        paths.setdefault(schema_path, {})[route.method.lower()] = operation
 
     info: dict[str, Any] = {"title": app.title, "version": app.version}
     if app.description:
         info["description"] = app.description
-    return {
+    document: dict[str, Any] = {
         "openapi": "3.1.0",
         "info": info,
         "paths": paths,
         "components": {"schemas": components},
     }
+    schemes = getattr(app, "_security_schemes", {})
+    if schemes:
+        document["components"]["securitySchemes"] = {
+            name: scheme.to_openapi() for name, scheme in schemes.items()}
+    global_security = _security_requirement(
+        getattr(app, "_global_security", None))
+    if global_security:
+        document["security"] = global_security
+    if prefix:
+        document["servers"] = [{"url": prefix}]
+    return document
+
+
+def _allows_none(annotation: Any) -> bool:
+    return type(None) in typing.get_args(annotation)
+
+
+def _security_requirement(spec: Any) -> list[dict[str, list[str]]]:
+    from .security import normalize_security
+
+    return [{name: scopes} for name, scopes in normalize_security(spec)]
 
 
 def swagger_html(openapi_path: str, title: str) -> str:
@@ -332,7 +431,8 @@ The raw schema is at <a href="{openapi_path}">{openapi_path}</a>.</p></noscript>
         onerror="document.getElementById('offline').hidden=false"></script>
 <script>
 if (window.SwaggerUIBundle) {{
-  SwaggerUIBundle({{url: "{openapi_path}", dom_id: "#swagger-ui"}});
+  SwaggerUIBundle({{url: "{openapi_path}", dom_id: "#swagger-ui",
+    persistAuthorization: true}});
 }} else {{
   document.getElementById('offline').hidden = false;
 }}

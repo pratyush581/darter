@@ -30,12 +30,13 @@ Labels:
 | Rust multipart | Shipped buffered (upload guard + Request.parts()/multipart() parse in Rust; parity-tested) | `crates/darter-core/src/multipart.rs`, `crates/darter-py/src/lib.rs` (`PyRequest.multipart`) |
 | PyO3 bridge | Shipped for HTTP + streaming responses; partial overall | `crates/darter-py/src/lib.rs` |
 | Python fallback engine | Shipped (reference implementation) | `darter/http.py`, `darter/websocket.py`, `darter/router.py` |
-| WS pause / rooms / resume | Shipped on Python engine; partial on Rust | `darter/websocket.py`, `darter/app.py`, `darter/sessions.py`, `examples/chat.py` |
+| WS pause / rooms / resume | Shipped on Python engine; partial on Rust | `darter/websocket.py`, `darter/app.py`, `darter/sessions.py`, `examples/chat/app.py` |
+| WS gate (`ws.gate`) | Shipped on both engines (Python layer in `WsFacade` over send/receive; Rust parity-tested via subprocess) | `darter/app.py` (`WsFacade.gate`), `darter/websocket.py` (`GateTimeout`/`GateClosed`), `tests/test_ws_gate.py` |
 | SSE retry / keepalive / Last-Event-ID | Shipped (Python layer, both engines) | `darter/sse.py`, `darter/app.py` (`App.sse`) |
 | Uploads | Partial (engine-dependent enforcement) | `darter/files.py`, `darter/app.py` (`_check_upload`), `darter/http.py` |
 | Downloads + Range | Shipped, single-range only, no sendfile | `darter/files.py` (`send_file`) |
 | Config YAML/TOML/JSON/env/typed | Shipped with dependency caveats | `darter/config.py`, `pyproject.toml` |
-| DI scopes / lazy / overrides | Shipped, narrow (no nested deps, no teardown) | `darter/di.py`, `darter/app.py` |
+| DI scopes / lazy / overrides | Shipped; `Depends` nesting + generator teardown in Phase 4 (below) | `darter/di.py`, `darter/app.py` |
 | Middleware / errors | Shipped for HTTP; not for websockets | `darter/app.py`, `darter/errors.py` |
 | spawn / schedule / retry / circuit / upstream | Shipped (Python only, not top-level exports) | `darter/runtime.py`, `darter/app.py` |
 | Load shedding | Shipped tiers admit/TTL-queue/503+Retry-After, proof run recorded | `darter/runtime.py` (`Shedder`), `crates/darter-core/src/server.rs` |
@@ -218,15 +219,32 @@ Python engine — shipped. `darter/websocket.py`: `pause()`/`unpause()`
 client while sends continue; `Rooms` with join/leave/broadcast and a
 `skip_slow` mode that writes without draining; close codes, auto-pong,
 fragmentation. `WsFacade` in `darter/app.py` is the handler-facing API
-(`accept`, `send`, `send_json`, `receive`, `pause`, `unpause`, `close`,
-`join`, `leave`). Tested in `tests/test_websocket.py` (echo/close, ping,
-pause/resume flow control, rooms broadcast, resume from session log).
+(`accept`, `send`, `send_json`, `receive`, `gate`, `pause`, `unpause`,
+`close`, `join`, `leave`). Tested in `tests/test_websocket.py`
+(echo/close, ping, pause/resume flow control, rooms broadcast, resume
+from session log).
+
+Gate — shipped on both engines. `await ws.gate(name, timeout=None,
+data=None)` pauses the handler exactly there, sends
+`{"type": "gate", "name": name, "id": <per-connection seq>}` (plus
+`data`/`timeout` when given), and resumes with the `value` of the
+client's `{"type": "gate_response", "name": name, "id": id, "value": v}`
+(`action` alias; neither -> `None`). Timeout raises `GateTimeout`
+(`TimeoutError` subclass), disconnect/close while gated raises
+`GateClosed` (`ConnectionError` subclass, close code/reason attached);
+late/unknown responses are dropped, ordinary messages arriving while
+gated are buffered in order for `receive()` (bounded at 1024, then
+backpressure), and sends/broadcasts keep flowing. While `pause()`d a
+response is not read until `unpause()`, but the timeout still fires.
+Implemented once in `WsFacade` over send/receive — no Rust protocol
+work — and tested over real sockets incl. a Rust-engine subprocess in
+`tests/test_ws_gate.py`.
 
 Rust engine — partial, three concrete problems as inspected:
 
 1. `WsFacade.receive()` calls `self._impl.receive()`, but `PyWebSocket`
    (`crates/darter-py/src/lib.rs`) names the method `recv`. Handler code
-   doing `await ws.receive()` — including `examples/chat.py` — does not
+   doing `await ws.receive()` — including `examples/chat/app.py` — does not
    work on the Rust engine as inspected.
 2. `PyWebSocket` wraps the socket in a tokio `Mutex`, and `recv` holds the
    lock across the whole blocking receive. A concurrent `send_text`,
@@ -253,7 +271,7 @@ Resume after drop — partial by design, and the README oversells it slightly.
 What exists is `SessionStore` (`darter/sessions.py`): an in-memory
 append-only event log with sequence numbers, `events(after_seq=...)` replay,
 and `trim_before`. The framework does not wire it into websockets or SSE:
-replay-on-reconnect is handler code, demonstrated in `examples/chat.py`
+replay-on-reconnect is handler code, demonstrated in `examples/chat/app.py`
 (`?after=N` cursor, replay, then live loop) and tested at the store level
 (`tests/test_runtime.py`, `tests/test_websocket.py`). There is no automatic
 resume, no client protocol, and no durability (see session backends).
@@ -269,7 +287,7 @@ streamed as chunked bytes. Tested in `tests/test_sse.py` and
 `tests/test_regressions.py`.
 
 Caveats: resume/replay is the handler's job (read `last_event_id()`, replay
-from `SessionStore` or elsewhere — `examples/chat.py` shows the pattern,
+from `SessionStore` or elsewhere — `examples/chat/app.py` shows the pattern,
 including a 0.5 s polling live tail; there is no pub/sub push). The Rust
 SSE formatter exists but is unused by the App (above). Streamed responses
 close the connection on both engines rather than returning it to keep-alive.
@@ -292,14 +310,14 @@ Gaps:
 
 - With `stream_body=True` (Python engine), `_check_upload` deliberately
   returns early and the framework enforces nothing: the handler must wire
-  `MultipartParser` + `UploadGuard` itself, as `examples/chat.py` does.
+  `MultipartParser` + `UploadGuard` itself, as `examples/chat/app.py` does.
   The declarative options alone do not protect a streaming route.
 - On the Rust engine there is no streaming upload at all (buffered body,
   app-level cap; route `max_size` above the app cap is unreachable, above),
   and type checking re-parses the buffered body with the Python parser.
-- The `darter/files.py` module docstring shows `request.multipart()` and
-  `request.save_files(...)`; neither method exists on `Request`
-  (`darter/http.py`). That part of the documented API is not started.
+- `request.parts()` / `request.multipart()` exist on `Request`
+  (`darter/http.py`, buffered body). `request.save_files(...)` and a
+  `request.files` dict do not; there is no upload-progress callback.
 - Type validation is by declared content-type/extension only; no content
   sniffing. Non-file form fields are not type-checked.
 
@@ -328,6 +346,22 @@ either way. `App(config=path_or_dict, config_schema=...)` applies env
 overrides and picks up `log_level`/`access_log`/`debug` keys
 (`darter/app.py`). Tested in `tests/test_config.py` and
 `tests/test_regressions.py`.
+
+Env-wise config: env name from `App(env="prod")` > `DARTER_ENV` > `APP_ENV`
+(lower-cased, path-safe), exposed as `app.env` and mirrored into
+`app.config.env`. With an env selected, the env file is required and
+deep-merged over the optional base file (env wins per key, lists/scalars
+replace wholesale), then `DARTER_*` overrides land on top:
+`App(env="prod")` loads `./config.prod.toml` over `./config.toml`
+(.toml/.json/.yaml/.yml, first existing wins), `App(config="config/{env}.toml")`
+loads `config/prod.toml` over `config/config.toml`,
+`App(config="config.{env}.toml")` loads `config.prod.toml` over
+`config.toml`, and a plain path with an env (`App(config="settings.toml",
+env="prod")`) loads `settings.prod.toml` over `settings.toml`. A missing
+env file raises `ConfigError` listing every path tried — the base alone
+never suffices once an env is selected. A dict config never triggers a
+file search, and with no env selected and no `{env}` placeholder `config=`
+behaves exactly as before (an `env` key then only labels `app.env`).
 
 Caveats: "zero runtime dependencies" (README) holds only for JSON config on
 Python ≥3.11. YAML needs the `yaml` extra (PyYAML) and TOML on Python 3.10
@@ -586,3 +620,244 @@ param route 23,064 vs 12,512, echo 11,703 vs 9,966, static `/healthz`
   sync client. Audit vs Litestar: `docs/dx-audit.md`.
 - **Load shedding proof**: `benchmarks/load_shed.py`, recorded in
   `benchmarks/README.md` (tiers + 6.6 KB/conn at 2,000 idle conns).
+
+## Phase 4B additions (battle-ready, branch p4-battle)
+
+Shipped, both engines unless noted, tests in
+`tests/test_phase4_battle.py` + `tests/test_phase4_rust_parity.py`
+(Rust subprocess; skipped without the wheel):
+
+- **CORS**: `app.add_cors(...)` / `App(cors=...)`, preflight via
+  framework OPTIONS routes, credentials reflect origin, correct Vary.
+  Static fast-path responses carry no CORS headers (they bypass
+  dispatch by design); preflight to a static path still works.
+- **Security schemes**: `app.add_security_scheme(name, api_key() /
+  bearer() / oauth2())`, per-route `security=` / `App(security=)`,
+  in OpenAPI + Swagger Authorize. Enforcement only with a `verify`
+  callable (401 problem; identity in `request.state["auth"]`);
+  without it, documentation-only. OAuth2 scopes are declared, not
+  checked. Websocket: Python rejects pre-upgrade (401), Rust closes
+  post-upgrade with 4401.
+- **DI teardown + nesting**: generator/async-generator providers and
+  factories tear down after the response (reverse order, on error and
+  timeout; after stream exhaustion for streamed responses);
+  app-scope on shutdown. Nested factory params resolve recursively
+  with the per-request cache; cycles raise ProviderError.
+- **Header/Cookie/Query injection**: `Header()`/`Cookie()`/`Query()`
+  markers (default or `Annotated` form), typed conversion, 422
+  problem with `errors[].loc`, reflected in OpenAPI.
+- **Problem details**: RFC 7807 `application/problem+json` by
+  default everywhere (including core-generated 404/405/413/503),
+  legacy `error` field kept as an extension; `App(problem_details=
+  False)` restores the old body. Validation errors carry `errors`.
+- **Graceful shutdown**: SIGTERM/SIGINT stops accepting, readiness
+  flips 503, websockets close 1001, in-flight drains up to
+  `shutdown_timeout`, then force-close; `on_shutdown` hooks +
+  app-scope DI teardown; workers drain per process; second signal
+  force-exits (Rust watcher). `app.shutdown()` for the Python engine.
+- **Health/readiness**: static `/healthz` fast path unchanged;
+  `/readyz` from `add_readiness_check` (never cached, 503 with
+  per-check detail, auto-installed when checks exist).
+- **Timeouts + body limits**: `App(request_timeout=)` / route
+  `timeout=` -> 504 problem (sync handlers run in a thread when a
+  timeout applies and no middleware; middleware-wrapped sync
+  handlers can still block the loop). Body cap: app `max_body`,
+  per-route `max_body=`/`max_size=` either direction, streaming
+  uploads counted with 413; on Rust the core buffers up to the
+  largest route cap and dispatch enforces each route's own cap.
+- **Entrypoint prefix**: `App(prefix="/custom")` (alias `root_path=`)
+  mounts all routes (user/static/health/readiness/websocket/SSE/
+  openapi/docs/redoc) under the prefix; unprefixed 404; trailing
+  slash normalized; root `/` serves at both `/custom/` and
+  `/custom`. OpenAPI paths stay relative with
+  `servers=[{"url": "/custom"}]`; Swagger/ReDoc fetch the prefixed
+  schema. `X-Forwarded-Prefix` is deliberately ignored (static
+  registration on both engines; set `prefix=` to match the proxy
+  mount, for proxies that do not strip it).
+
+## Phase 4C additions (CLI, lifespan, modern-apps, ECS — branch p4-battle)
+
+Shipped, both engines unless noted. Tests: `tests/test_cli.py`,
+`tests/test_lifespan.py`, `tests/test_modern_dx.py`,
+`tests/test_static_files.py`, `tests/test_middleware.py`,
+`tests/test_ecs.py`, cargo router tests.
+
+- **CLI**: `darter run app:app --host --port --workers --reload`
+  console script (both pyprojects) + `python -m darter run ...`.
+  Import string `module[:attr]` (attr defaults to `app`, dotted attrs,
+  `--factory`), clear import/attribute/type errors (exit 2), no
+  main.py required. `--host`/`--port` default from `$HOST`/`$PORT`;
+  `--env` sets `DARTER_ENV` before import; `--app-dir` for sys.path.
+  `--reload` is dev-only: stdlib polling of `*.py` under `--app-dir`,
+  debounced full subprocess restart (SIGTERM drain, kill after grace),
+  waits for a fix if the child dies, refuses `--workers > 1`. It does
+  not watch templates/config/static assets, preserve connections, or
+  follow symlinked dirs.
+- **Lifespan**: `App(lifespan=asynccontextmanager)` (callable takes
+  `app` or nothing; yielded dict merges into `app.state`) plus
+  `@app.on_startup` (alias of `on_start`, sync+async) /
+  `@app.on_shutdown`. Order (Starlette/FastAPI-familiar): lifespan
+  enter -> startup hooks -> serve -> drain -> shutdown hooks ->
+  lifespan exit -> app-scope DI teardown, once per worker process.
+  Startup-hook failure exits the lifespan with the error and binds
+  nothing; lifespan-enter failure runs no hooks; shutdown hook /
+  lifespan-exit failures are logged and never block teardown. On the
+  Rust engine lifespan+hooks run on the background handler loop, so
+  resources enter/exit on the loop handlers use (handler_loops > 1
+  still spreads handlers across loops).
+- **Shutdown delay (ECS/ALB)**: `App(shutdown_delay=seconds)` flips
+  readiness to 503 at SIGTERM/SIGINT, keeps serving during the delay
+  (ALB deregistration), then drains within `shutdown_timeout`;
+  second signal force-exits. Keep delay + timeout inside the
+  orchestrator stop timeout (ECS `stopTimeout`, default 30s).
+  `/healthz` (static liveness) and `/readyz` (dynamic readiness) are
+  auto-installed unless user-registered or `health_routes=False`.
+- **Background tasks**: `BackgroundTasks` handler-parameter injection,
+  `Response(background=...)` on all constructors, `app.background()`
+  for immediate scheduling. Sequential, sync callables in a thread,
+  failures logged/isolated, dropped if the handler raises, after
+  stream exhaustion for streams. Python engine runs them after the
+  bytes are written; Rust once the response is handed to the core
+  (may overlap the final flush). In-process per worker, not durable.
+- **Cookies**: `Response.set_cookie` (domain/expires/validation/
+  chaining, SameSite=None requires Secure) and `delete_cookie`.
+- **Static files**: `app.static_files("/static", dir)` — nested paths
+  via new `{name:path}` catch-all routes in both routers
+  (literal/param beat catch-all), index file, traversal and
+  symlink-escape 404, ETag/Last-Modified/Cache-Control, 304
+  conditionals, single Range 206 + If-Range, HEAD fallback. Normal
+  handler route (middleware/auth/gzip apply), streamed from disk;
+  not the prebuilt static fast path, no sendfile.
+- **Middleware**: outer pipeline `app.add_middleware` wraps whole
+  dispatch incl. error mapping, outermost-first; helpers
+  `add_request_id` (honor/generate X-Request-ID, log-context bind),
+  `add_gzip` (q-values, content-type allowlist, SSE excluded,
+  minimum size incl. streams, Vary), `add_rate_limit` (in-memory
+  token bucket per IP/header/callable key, 429 problem +
+  Retry-After + X-RateLimit-*, health/readiness excluded).
+  Per-worker buckets: effective limit multiplies with workers/hosts.
+  Boundary, same as CORS: no websockets, static fast-path routes, or
+  router-generated 404/405.
+- **Auth helpers**: `api_key_dependency` / `bearer_dependency`
+  Depends factories (verify callable or constant-time key/token set,
+  401 problem). OpenAPI schemes already existed (`api_key`/`bearer`/
+  `oauth2` + `add_security_scheme`).
+- **Templates**: `App(templates=dir|engine)` + `app.render(...)`;
+  Jinja2 only via the optional `templates` extra (clear error when
+  missing), or any engine with `render(name, context)` / callable.
+  Synchronous render.
+- **Proxy headers (ECS/ALB)**: `App(proxy_headers=True|hops)` trusts
+  X-Forwarded-For/Proto/Host/Port for `request.client_ip` / `scheme`
+  / `host` / `url`; spoofed earlier XFF entries are ignored per hop
+  count, invalid values fall back to the socket peer/Host.
+  X-Forwarded-Prefix is still never trusted for routing. Only enable
+  behind a proxy that sets these headers. Rust requests now carry
+  real `client_addr` + HTTP version (parity with Python engine).
+- **Container logging/config**: structured JSON to stdout by default
+  (queue sink, flushed on shutdown), credential-looking log fields
+  redacted, access log still opt-in. Env-wise config + `DARTER_*`
+  overrides already shipped; inject secrets as environment variables
+  (ECS `secrets`), never log `app.config` (overrides land in the
+  tree). `App(idle_timeout=65)` configurable on both engines; keep
+  it above the ALB idle timeout (default 60s).
+- **arm64 / Graviton**: abi3 wheel config exists, but CI builds one
+  x86_64 platform and there is no publish step; no aarch64 wheel is
+  verified on this branch. Fargate arm64 tasks need an aarch64 wheel
+  (arm runner or maturin cross-build) matching the image arch, or
+  the pure-Python engine runs the same API slower. Do not ship an
+  x86_64 wheel in an arm64 image expecting the Rust core.
+
+### Roadmap after Phase 4C (not shipped, do not claim)
+
+- DTO layer (request/response DTOs, partial update, exclusion) and
+  response-model OpenAPI schemas; guards as first-class route/app
+  objects beyond security schemes + Depends.
+- Channels/pub-sub (cross-worker websocket fan-out), durable/cross-
+  worker sessions, durable background job queue with retries.
+- Shared-store rate limiting (Redis) and per-route limits; middleware
+  on websockets and router 404/405/static fast path.
+- HTTP/2, server TLS, sendfile/zero-copy, streaming request bodies
+  over the Rust bridge, multi-range + conditional `send_file`.
+- Async template rendering, template reload in `--reload`, watching
+  non-Python files for reload, worker supervision/restart policy.
+- Pagination helpers, ASGI compatibility layer, Scalar docs UI,
+  websocket test client.
+- Wheel matrix (linux x86_64 + aarch64, macOS) with a publish step;
+  arm64 CI verification before claiming Graviton support.
+## Phase 4 additions (unreleased — verify against final code)
+
+Battle-ready surface + docs/trust polish. Documented in
+`tutorial/battle-ready.md`, `tutorial/depends-validation.md`,
+`tutorial/logging.md`, `tutorial/openapi.md`, `tutorial/testing.md`;
+changelog under Unreleased. Parent integration verifies each item
+against the merged perf/battle code before this section is treated as
+shipped evidence:
+
+- **CORS** `app.add_cors(...)` + preflight; **security schemes**
+  api-key/bearer/oauth2 + per-route `security=` (documents auth,
+  enforcement is application code).
+- **DI** generator teardown + nesting via `Depends(factory)`;
+  **Header()/Cookie()** injection.
+- **RFC 7807 problem details** by default
+  (`App(problem_details=False)` legacy opt-out) — breaking error shape.
+- **Graceful shutdown/drain**, **/healthz vs /readyz** +
+  `add_readiness_check`, **request timeouts**, **body limits**.
+- **Prefix mounting** `App(prefix="/custom")`/`root_path` alias (all
+  routes+docs+openapi under prefix; `X-Forwarded-Prefix` ignored).
+- **Env-wise config** `App(env="prod")` / `config="config/{env}.toml"`
+  / `DARTER_ENV` (final API; `env=` wins, deep-merge overrides,
+  fail-fast on missing env/file).
+- **Websocket gate** `await ws.gate(name, data=..., timeout=...)`
+  approval pause, both engines: server
+  `{"type": "gate", "name", "id", "data", "timeout"}` → client
+  `{"type": "gate_response", "name", "id", "value"}` (`action` alias);
+  timeout `darter.GateTimeout`, disconnect `darter.GateClosed`.
+  Documented in `tutorial/websockets.md`.
+- **Docs/trust**: README 2026 rewrite, Material polish, new tutorials,
+  `SECURITY.md`/`CONTRIBUTING.md`/`CODE_OF_CONDUCT.md`, issue/PR
+  templates, `CHANGELOG.md`, llms.txt/llms-full.txt Phase-4 update.
+  Still not: TLS/HTTP2, io_uring, durable sessions, PyPI publication.
+
+## Final Phase 4 integration (this branch)
+
+- **Benchmark presentation**: README + `docs/benchmarks.md` carry the
+  Phase 4 comparison table (Case | darter | Litestar | FastAPI, req/s
+  range + p99 per cell, bold per metric — Litestar hello/param p99
+  bold, darter throughput and echo p99 bold; FastAPI param shown as
+  not measured in that run). Method line attached (10s × 3 repeats,
+  50 conns, workers=1, 0 errors, same 4-core box, client shared).
+- **Soak**: `benchmarks/soak.py` (sustained + churn + slow clients,
+  RSS/fd before/during/after, leak verdict). 90s run 2026-12-23:
+  696,760 requests, 0 errors, RSS 28.6 → 29.1 MiB, fds 12 → 12 —
+  PASS, no leak signal. Numbers in `benchmarks/README.md`.
+- **Resources**: `benchmarks/resources.py` — CPU/RSS at idle and at
+  ~5k req/s fixed load (achieved 4,974–4,991), per-1,000-req/s CPU
+  cost (darter 5.00 %-pts / 50.0 µs per request vs Litestar 8.63 /
+  86.3 µs, FastAPI 12.57 / 125.7 µs), startup (0.17s vs 0.66/0.58s),
+  RSS per idle connection re-verified at 7.4 KB/conn (2,000 held;
+  earlier claim 6.6), wheel 0.59 MB, closure 2.1 MB vs 27.8/32.8 MB,
+  container image **estimate** ~132 MB vs ~158/~163 MB (assumed
+  python:3.12-slim 130 MB base + measured closure; docker unavailable,
+  not a measurement).
+- **Examples**: `examples/chat/` (moved from `examples/chat.py`),
+  `examples/crud_sqlite/`, `examples/upload_service/` — each with
+  README + `smoke_test.py`, run standalone and in the suite via
+  `tests/test_examples.py`.
+- **PyPI readiness (not published)**: name `darter` verified free on
+  PyPI 2026-12-23; version 0.1.0; metadata/classifiers/urls in both
+  pyprojects; sdist + abi3 wheel built locally, `twine check` passed
+  both, contents inspected (no `__pycache__`, LICENSE included).
+  `release.yml.to-add` in the repo root is the prepared-but-inactive
+  rich-rs/maturin-action workflow (macOS aarch64, Linux x86_64 +
+  aarch64, Windows x86_64, sdist, GitHub Release, twine upload via
+  `secrets.PYPI_API_TOKEN`); header comment is the publish checklist
+  (move to `.github/workflows/release.yml`, add secret, tag v0.1.0).
+  The linux/aarch64 wheel remains **unverified until the first
+  release builds it**.
+- **ECS/docs**: `docs/ecs.md` (Fargate/ALB wiring) and
+  `docs/tutorial/modern-apps.md` (CLI, lifespan, background,
+  static_files, request-id/gzip/rate-limit, templates, cookies, auth
+  helpers) added to nav; stale absent-claims (CORS/middleware/
+  on_shutdown/catch-all/delete_cookie) removed from AGENTS.md,
+  CONTRIBUTING, api.md, faq, llms.txt/llms-full.txt; doc snippets for
+  the new APIs executed in `tests/test_docs_examples.py`.

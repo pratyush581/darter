@@ -21,7 +21,9 @@ python benchmarks/run.py [--seconds 5] [--conns 50]   # needs fastapi/litestar/u
 python benchmarks/smoke.py
 mkdocs serve                        # docs preview (pip install "mkdocs-material>=9.5,<10")
 mkdocs build --strict               # docs gate, as in CI
-python examples/chat.py             # agentic chat example
+python examples/chat/app.py             # agentic chat example
+python benchmarks/soak.py --seconds 90  # sustained+churn+slow leak soak
+python benchmarks/resources.py          # CPU/RSS/startup/size vs Litestar/FastAPI
 ```
 
 CI: cargo test + clippy; wheel build + smoke (`has_rust_core()` assert);
@@ -48,7 +50,8 @@ crates/darter-core/   Rust core: server, http1, router, ws, sse, multipart
 crates/darter-py/     PyO3 bindings: Rust event loop calling Python handlers
 tests/                pytest suite (real sockets; app.serve = Python engine)
 benchmarks/           hello-JSON harness; README.md holds recorded numbers + method
-examples/chat.py      ws + SSE + upload + resume example
+examples/            chat/ (ws+SSE+upload+resume), crud_sqlite/, upload_service/
+                     each with README + smoke_test.py (in tests/test_examples.py)
 docs/                 MkDocs site; status.md = honest shipped/partial/planned ledger
 llms.txt, docs/llms.txt, docs/llms-full.txt   agent-readable API summaries (keep in sync)
 ```
@@ -102,10 +105,14 @@ llms.txt, docs/llms.txt, docs/llms-full.txt   agent-readable API summaries (keep
 - **Never invent APIs** in code, docs, or answers. Absent by design or
   not yet built: request-body validation beyond model params (dataclass/
   TypedDict/pydantic/msgspec body params ARE validated, 422 on failure),
-  CORS/any built-in middleware, `on_shutdown`, `app.url_for` (it is
-  `app.router.url_for`), wildcard/catch-all routes, `APIRouter`-style
-  grouping, header/cookie/body parameter injection, multi-value query
-  params, durable/cross-worker sessions. Document absences as absences.
+  `app.url_for` (it is `app.router.url_for`), `APIRouter`-style
+  grouping, `{id:int}` converters, multi-value query params,
+  durable/cross-worker sessions, TLS/HTTP2. (Built in, do not document
+  as absent: CORS, request-id/gzip/rate-limit middleware, lifespan +
+  `on_startup`/`on_shutdown`, `{name:path}` catch-all routes +
+  `app.static_files`, header/cookie/query injection, background
+  tasks, templates, cookie set/delete, api-key/bearer auth helpers,
+  `darter run` CLI.) Document absences as absences.
 - **Exact signatures.** `docs/api.md` and `llms*.txt` carry exact
   signatures with defaults; if you change a signature, update them in
   the same change, and keep `llms.txt` and `docs/llms.txt` identical.

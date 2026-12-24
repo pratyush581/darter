@@ -1,0 +1,39 @@
+name: Feature request
+description: Propose an API or capability. Check docs/status.md first — it may be planned.
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Darter's bar: dead-easy, tiny footprint, same API on both engines,
+        honest status. Proposals that show the API they'd want merge fastest.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do that Darter makes hard or impossible today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposed-api
+    attributes:
+      label: Proposed API
+      description: Sketch the call site you'd like to write.
+      placeholder: |
+        app.add_thing(...)
+      render: python
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds today; how FastAPI/Litestar/Starlette do it, if relevant.
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Scope guess
+      options:
+        - Python API only
+        - Rust core too
+        - Docs only
+        - Unsure

@@ -9,17 +9,53 @@
 
 Without a dataclass, `validate(raw)` wraps the tree in `Node` so `cfg.db.url`
 works with attribute access anyway.
+
+Env-wise config (through ``App``; see ``load_env_config``): the environment
+name comes from ``App(env="prod")``, else ``DARTER_ENV``, else ``APP_ENV``
+(first non-empty wins, lower-cased). With an env selected, the env file is
+required and an optional base file is layered under it (deep merge, env
+wins, lists/scalars replace wholesale), then ``DARTER_*`` variables override
+everything. Conventions, first match wins:
+
+    App(env="prod")                      # ./config.prod.toml over ./config.toml
+                                         # (.toml, then .json, .yaml, .yml)
+    App(config="config/{env}.toml")      # config/prod.toml over config/config.toml
+    App(config="config.{env}.toml")      # config.prod.toml over config.toml
+    App(config="settings.toml", env="prod")  # settings.prod.toml over settings.toml
+
+A missing env file raises ``ConfigError`` listing every path tried (the
+base file alone is never enough once an env is selected — a typo'd env must
+not silently run on base settings). ``app.env`` is the selected env (or
+``None``), and ``app.config.env`` mirrors it. With no env selected anywhere
+and no ``{env}`` placeholder, ``App(config=...)`` behaves exactly as before.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import types
 from dataclasses import MISSING, fields, is_dataclass
 from typing import Any, Union, get_args, get_origin, get_type_hints
 
-__all__ = ["ConfigError", "Node", "apply_env_overrides", "load_config", "validate"]
+__all__ = [
+    "ConfigError",
+    "Node",
+    "apply_env_overrides",
+    "deep_merge",
+    "load_config",
+    "load_env_config",
+    "resolve_env",
+    "validate",
+]
+
+# Env names become part of a file path, so keep them path-safe: no slashes,
+# no dots, no traversal. "prod", "dev", "staging-eu", "qa_2" are all fine.
+_ENV_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
+
+# Auto-select search order when only an env is given (App(env="prod")).
+_ENV_EXTENSIONS = (".toml", ".json", ".yaml", ".yml")
 
 
 class ConfigError(Exception):
@@ -54,6 +90,135 @@ def load_config(path: str) -> dict[str, Any]:
             ) from exc
         return yaml.safe_load(data.decode("utf-8"))
     raise ConfigError(f"unsupported config format: {path!r} (use .yaml/.toml/.json)")
+
+
+def resolve_env(env: str | None = None) -> str | None:
+    """The selected environment name, or ``None`` when none is selected.
+
+    Precedence: the explicit ``env`` argument, then ``DARTER_ENV``, then
+    ``APP_ENV``. Empty/whitespace values are treated as unset and fall
+    through. The name is stripped and lower-cased (``" Prod "`` -> ``"prod"``)
+    and must be path-safe, since it becomes part of a config file path.
+    """
+    for candidate in (env, os.environ.get("DARTER_ENV"), os.environ.get("APP_ENV")):
+        if candidate is None:
+            continue
+        if not isinstance(candidate, str):
+            raise TypeError(f"env must be a string, got {type(candidate).__name__}")
+        normalized = candidate.strip().lower()
+        if not normalized:
+            continue
+        if not _ENV_NAME.fullmatch(normalized):
+            raise ConfigError(
+                f"invalid env name {candidate!r}: use letters, digits, '-' or '_' "
+                "(the env name becomes part of a config file path)")
+        return normalized
+    return None
+
+
+def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """``override`` layered over ``base``: nested dicts merge recursively
+    (override wins per key, base-only keys survive); every non-dict value —
+    lists included — replaces wholesale, never concatenates. Neither input
+    is mutated."""
+    out = _deep_copy(base)
+    for key, value in override.items():
+        existing = out.get(key)
+        if isinstance(existing, dict) and isinstance(value, dict):
+            out[key] = deep_merge(existing, value)
+        else:
+            out[key] = _deep_copy(value)
+    return out
+
+
+def load_env_config(config: str | None, env: str | None) -> dict[str, Any]:
+    """Load the layered base + env config files for a selected env.
+
+    ``config`` is the path/pattern from ``App(config=...)`` (or ``None`` for
+    auto-select in the current directory) and ``env`` the already-resolved
+    env name from :func:`resolve_env`. Returns the merged raw dict; callers
+    apply ``DARTER_*`` overrides on top. The env file must exist — a missing
+    one raises ``ConfigError`` listing every path tried — while the base
+    file is optional. See the module docstring for the path conventions.
+    """
+    if env is None:
+        # Only reachable via a "{env}" placeholder with no env selected.
+        raise ConfigError(
+            f"config path {config!r} contains an '{{env}}' placeholder but no "
+            "env is selected: pass App(env='prod') or set DARTER_ENV / APP_ENV")
+    env_paths, base_paths = _env_candidates(config, env)
+    env_path = next((p for p in env_paths if os.path.isfile(p)), None)
+    if env_path is None:
+        tried = [f"{p} (env file, required)" for p in env_paths]
+        tried += [f"{p} (base file, optional)" for p in base_paths]
+        raise ConfigError(
+            f"config file for env {env!r} not found; tried: "
+            + ", ".join(tried)
+            + ". Create the env file, or select another env via "
+            "App(env=...), DARTER_ENV or APP_ENV.")
+    base_path = next(
+        (p for p in base_paths if p != env_path and os.path.isfile(p)), None)
+    raw: dict[str, Any] = {}
+    if base_path is not None:
+        raw = _load_mapping(base_path)
+    return deep_merge(raw, _load_mapping(env_path))
+
+
+def _env_candidates(config: str | None, env: str) -> tuple[list[str], list[str]]:
+    """(env file candidates, base file candidates) for a config argument."""
+    if config is None:
+        # App(env="prod") / DARTER_ENV / APP_ENV with no path: convention
+        # files in the current directory, first existing extension wins.
+        return ([f"config.{env}{ext}" for ext in _ENV_EXTENSIONS],
+                [f"config{ext}" for ext in _ENV_EXTENSIONS])
+    if "{env}" in config:
+        env_path = config.replace("{env}", env)
+        base_path = _placeholder_base(config)
+        return [env_path], [base_path] if base_path and base_path != env_path else []
+    stem, ext = os.path.splitext(config)
+    if stem.endswith(f".{env}"):
+        # Already the env file (config="config.prod.toml", env="prod"):
+        # the base is the same name without the env segment.
+        return [config], [stem[: -(len(env) + 1)] + ext]
+    # Plain path + env: the given file is the base, "<stem>.<env><ext>"
+    # next to it is the env overlay (settings.toml -> settings.prod.toml).
+    return [f"{stem}.{env}{ext}"], [config]
+
+
+def _placeholder_base(pattern: str) -> str | None:
+    """Base-file sibling of an ``{env}`` pattern, or ``None`` if there is no
+    sensible one. ``config.{env}.toml`` -> ``config.toml``;
+    ``config/{env}.toml`` -> ``config/config.toml`` (a bare ``{env}`` stem
+    pairs with a ``config`` base); ``config/{env}/settings.toml`` ->
+    ``config/settings.toml``."""
+    directory, filename = os.path.split(pattern)
+    stem, ext = os.path.splitext(filename)
+    if stem == "{env}":
+        stem = "config"
+    elif stem.endswith(".{env}"):
+        stem = stem[: -len(".{env}")]
+    elif stem.startswith("{env}."):
+        stem = stem[len("{env}."):]
+    elif "{env}" in stem:
+        stem = stem.replace("{env}", "").strip(".-_") or "config"
+    if "{env}" in directory:
+        directory = (directory.replace("{env}/", "").replace("/{env}", "")
+                     .replace("{env}", ""))
+    base = os.path.join(directory, stem + ext) if directory else stem + ext
+    return base if "{env}" not in base else None
+
+
+def _load_mapping(path: str) -> dict[str, Any]:
+    """A layered config file must hold a mapping at the top level; an empty
+    file (e.g. empty YAML) counts as an empty mapping."""
+    data = load_config(path)
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigError(
+            f"config file {path!r} must contain a mapping at the top level, "
+            f"got {type(data).__name__}")
+    return data
 
 
 def apply_env_overrides(raw: dict[str, Any], prefix: str = "DARTER") -> dict[str, Any]:

@@ -34,6 +34,7 @@ import json
 import logging
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -51,11 +52,15 @@ __all__ = [
     "log_context",
     "normalize_access_log",
     "set_context",
+    "set_request_context",
     "stdlib_handler",
 ]
 
 LEVELS = {"debug": 10, "info": 20, "warning": 30, "warn": 30,
           "error": 40, "critical": 50}
+_SENSITIVE_FIELD = re.compile(
+    r"password|passwd|secret|token|api[_-]?key|authorization|credential",
+    re.IGNORECASE)
 Level = int
 AccessLogSetting = bool | float
 
@@ -253,6 +258,11 @@ class Logger:
         record.update(_LOG_CONTEXT.get())
         record.update(self.fields)
         record.update(fields)
+        # Secrets never reach stdout/CloudWatch: redact values whose
+        # field name looks credential-bearing.
+        for key in list(record):
+            if _SENSITIVE_FIELD.search(key):
+                record[key] = "***"
         # Never let logging kill a request.
         with contextlib.suppress(Exception):
             self._sink(record)
@@ -280,6 +290,14 @@ def current_context() -> dict[str, Any]:
 
 def set_context(fields: dict[str, Any]) -> None:
     _LOG_CONTEXT.set(dict(fields))
+
+
+def set_request_context(request_id: str, method: str, path: str) -> None:
+    """Bind the per-request fields dispatch sets on every request.
+    Same dict set_context would build, without the defensive copy
+    (the dict is created here and owned by the context)."""
+    _LOG_CONTEXT.set(
+        {"request_id": request_id, "method": method, "path": path})
 
 
 def log_context(**fields: Any) -> Any:

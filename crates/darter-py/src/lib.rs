@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyModule, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyList, PyModule, PyString, PyTuple};
 
 use darter_core::http1;
 use darter_core::multipart::parse_multipart;
@@ -87,19 +87,48 @@ impl PyRequest {
         self.inner.lock().unwrap().route_id
     }
 
+    /// Peer (ip, port) of the connection, or None.
     #[getter]
-    fn method(&self) -> String {
-        self.inner.lock().unwrap().method.clone()
+    fn client_addr(&self) -> Option<(String, u16)> {
+        self.inner
+            .lock()
+            .unwrap()
+            .client_addr
+            .map(|addr| (addr.ip().to_string(), addr.port()))
     }
 
     #[getter]
-    fn path(&self) -> String {
-        self.inner.lock().unwrap().path.clone()
+    fn version(&self) -> String {
+        let (major, minor) = self.inner.lock().unwrap().version;
+        format!("HTTP/{major}.{minor}")
+    }
+
+    /// (route_id, method, path, raw_query) in one lock acquisition,
+    /// built from borrowed strings: dispatch reads all four on every
+    /// request, and four separate getters paid four locks + clones.
+    fn meta<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let inner = self.inner.lock().unwrap();
+        PyTuple::new(py, [
+            inner.route_id.into_pyobject(py)?.into_any(),
+            PyString::new(py, &inner.method).into_any(),
+            PyString::new(py, &inner.path).into_any(),
+            PyString::new(py, &inner.raw_query).into_any(),
+        ])
     }
 
     #[getter]
-    fn raw_query(&self) -> String {
-        self.inner.lock().unwrap().raw_query.clone()
+    fn method<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
+        PyString::new(py, &self.inner.lock().unwrap().method)
+    }
+
+    #[getter]
+    fn path<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
+        PyString::new(py, &self.inner.lock().unwrap().path)
+    }
+
+    #[getter]
+    fn raw_query<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
+        PyString::new(py, &self.inner.lock().unwrap().raw_query)
     }
 
     #[getter]
@@ -107,14 +136,13 @@ impl PyRequest {
         if let Some(cached) = &*self.cached_query.lock().unwrap() {
             return Ok(cached.bind(py).clone());
         }
-        let value = self
-            .inner
-            .lock().unwrap()
-            .query
-            .clone()
-            .into_pyobject(py)?
-            .into_any()
-            .unbind();
+        // Build the dict from borrowed entries; cloning the HashMap
+        // first was a full extra copy per request that reads query.
+        let dict = PyDict::new(py);
+        for (key, val) in &self.inner.lock().unwrap().query {
+            dict.set_item(key, val)?;
+        }
+        let value = dict.into_any().unbind();
         *self.cached_query.lock().unwrap() = Some(value.clone_ref(py));
         Ok(value.bind(py).clone())
     }
@@ -124,14 +152,19 @@ impl PyRequest {
         if let Some(cached) = &*self.cached_headers.lock().unwrap() {
             return Ok(cached.bind(py).clone());
         }
-        let value = self
-            .inner
-            .lock().unwrap()
+        let inner = self.inner.lock().unwrap();
+        let items: Vec<Bound<'_, PyTuple>> = inner
             .headers
-            .clone()
-            .into_pyobject(py)?
-            .into_any()
-            .unbind();
+            .iter()
+            .map(|(key, val)| {
+                PyTuple::new(py, [
+                    PyString::new(py, key).into_any(),
+                    PyString::new(py, val).into_any(),
+                ])
+            })
+            .collect::<PyResult<_>>()?;
+        drop(inner);
+        let value = PyList::new(py, items)?.into_any().unbind();
         *self.cached_headers.lock().unwrap() = Some(value.clone_ref(py));
         Ok(value.bind(py).clone())
     }
@@ -141,14 +174,11 @@ impl PyRequest {
         if let Some(cached) = &*self.cached_params.lock().unwrap() {
             return Ok(cached.bind(py).clone());
         }
-        let value = self
-            .inner
-            .lock().unwrap()
-            .params
-            .clone()
-            .into_pyobject(py)?
-            .into_any()
-            .unbind();
+        let dict = PyDict::new(py);
+        for (key, val) in &self.inner.lock().unwrap().params {
+            dict.set_item(key, val)?;
+        }
+        let value = dict.into_any().unbind();
         *self.cached_params.lock().unwrap() = Some(value.clone_ref(py));
         Ok(value.bind(py).clone())
     }
@@ -406,90 +436,121 @@ type RouteTuple = (
     Option<(u16, Vec<(String, String)>, Vec<u8>)>,
 );
 
+/// Interior mutability throughout: serve() blocks for the process
+/// lifetime, and stop() must be callable from a signal-watcher thread
+/// meanwhile — PyO3's borrow checker forbids that with &mut self.
 #[pyclass]
 pub struct CoreServer {
-    routes: Vec<RouteTuple>,
-    http_entry: Option<Py<PyAny>>,
-    ws_entry: Option<Py<PyAny>>,
-    config: ServerConfig,
+    routes: std::sync::Mutex<Vec<RouteTuple>>,
+    http_entry: std::sync::Mutex<Option<Py<PyAny>>>,
+    ws_entry: std::sync::Mutex<Option<Py<PyAny>>>,
+    config: std::sync::Mutex<ServerConfig>,
+    /// Graceful-shutdown trigger, shared with serve(): stop() (callable
+    /// from any thread, e.g. a signal-watcher thread) flips it and the
+    /// core stops accepting and drains in-flight connections.
+    shutdown_tx: std::sync::Arc<tokio::sync::watch::Sender<bool>>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
 }
 
 #[pymethods]
 impl CoreServer {
     #[new]
     fn new() -> Self {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         CoreServer {
-            routes: Vec::new(),
-            http_entry: None,
-            ws_entry: None,
-            config: ServerConfig::default(),
+            routes: std::sync::Mutex::new(Vec::new()),
+            http_entry: std::sync::Mutex::new(None),
+            ws_entry: std::sync::Mutex::new(None),
+            config: std::sync::Mutex::new(ServerConfig::default()),
+            shutdown_tx: std::sync::Arc::new(shutdown_tx),
+            shutdown_rx,
         }
+    }
+
+    /// Begin graceful shutdown: stop accepting, drain in-flight
+    /// connections for the configured shutdown_timeout, then serve()
+    /// returns. Safe to call from any thread; idempotent.
+    fn stop(&self) {
+        let _ = self.shutdown_tx.send(true);
     }
 
     /// Register an HTTP route; returns its route_id (registration order,
     /// matching the order routes were added).
-    fn add_route(&mut self, method: &str, path: &str) -> usize {
-        self.routes
-            .push((method.to_string(), path.to_string(), 0, None));
-        self.routes.len() - 1
+    fn add_route(&self, method: &str, path: &str) -> usize {
+        let mut routes = self.routes.lock().unwrap();
+        routes.push((method.to_string(), path.to_string(), 0, None));
+        routes.len() - 1
     }
 
-    fn add_ws_route(&mut self, path: &str) -> usize {
-        self.routes.push(("GET".to_string(), path.to_string(), 1, None));
-        self.routes.len() - 1
+    fn add_ws_route(&self, path: &str) -> usize {
+        let mut routes = self.routes.lock().unwrap();
+        routes.push(("GET".to_string(), path.to_string(), 1, None));
+        routes.len() - 1
     }
 
     /// Register a response served entirely in Rust: requests to it never
     /// cross into Python. Returns its route_id.
     #[pyo3(signature = (method, path, status, headers, body))]
     fn add_static_route(
-        &mut self,
+        &self,
         method: &str,
         path: &str,
         status: u16,
         headers: Vec<(String, String)>,
         body: Vec<u8>,
     ) -> usize {
-        self.routes.push((
+        let mut routes = self.routes.lock().unwrap();
+        routes.push((
             method.to_string(),
             path.to_string(),
             2,
             Some((status, headers, body)),
         ));
-        self.routes.len() - 1
+        routes.len() - 1
     }
 
-    fn set_http_entry(&mut self, entry: Py<PyAny>) {
-        self.http_entry = Some(entry);
+    fn set_http_entry(&self, entry: Py<PyAny>) {
+        *self.http_entry.lock().unwrap() = Some(entry);
     }
 
-    fn set_ws_entry(&mut self, entry: Py<PyAny>) {
-        self.ws_entry = Some(entry);
+    fn set_ws_entry(&self, entry: Py<PyAny>) {
+        *self.ws_entry.lock().unwrap() = Some(entry);
     }
 
-    #[pyo3(signature = (max_body=None, max_connections=None, idle_timeout=None, shed_at=None, queue_timeout=None))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (max_body=None, max_connections=None, idle_timeout=None, shed_at=None, queue_timeout=None, shutdown_timeout=None, problem_details=None))]
     fn configure(
-        &mut self,
+        &self,
         max_body: Option<usize>,
         max_connections: Option<usize>,
         idle_timeout: Option<f64>,
         shed_at: Option<f64>,
         queue_timeout: Option<f64>,
+        shutdown_timeout: Option<f64>,
+        problem_details: Option<bool>,
     ) {
+        let mut config = self.config.lock().unwrap();
         if let Some(v) = max_body {
-            self.config.max_body = v;
+            config.max_body = v;
         }
         if let Some(v) = max_connections {
-            self.config.max_connections = v;
+            config.max_connections = v;
         }
         if let Some(v) = idle_timeout {
-            self.config.idle_timeout = std::time::Duration::from_secs_f64(v.max(0.0));
+            config.idle_timeout = std::time::Duration::from_secs_f64(v.max(0.0));
         }
         if let Some(v) = shed_at {
-            self.config.shed_at = v.clamp(0.0, 1.0);
+            config.shed_at = v.clamp(0.0, 1.0);
         }
         if let Some(v) = queue_timeout {
-            self.config.queue_timeout = std::time::Duration::from_secs_f64(v.max(0.0));
+            config.queue_timeout = std::time::Duration::from_secs_f64(v.max(0.0));
+        }
+        if let Some(v) = shutdown_timeout {
+            config.shutdown_timeout =
+                std::time::Duration::from_secs_f64(v.max(0.0));
+        }
+        if let Some(v) = problem_details {
+            config.problem_details = v;
         }
     }
 
@@ -498,7 +559,7 @@ impl CoreServer {
     /// Python handlers run normally on the tokio runtime's threads.
     #[pyo3(signature = (host, port, event_loop=None, reuse_port=false, event_loops=None))]
     fn serve(
-        &mut self,
+        &self,
         py: Python<'_>,
         host: &str,
         port: u16,
@@ -521,14 +582,23 @@ impl CoreServer {
         }
         // Clone everything we need; `detach` forbids holding pyclass
         // borrows across the release.
-        let routes = std::mem::take(&mut self.routes);
+        let routes = std::mem::take(&mut *self.routes.lock().unwrap());
         let http_entry = self
             .http_entry
+            .lock()
+            .unwrap()
             .as_ref()
             .map(|entry| entry.clone_ref(py))
             .ok_or_else(|| PyRuntimeError::new_err("set_http_entry first"))?;
-        let ws_entry = self.ws_entry.as_ref().map(|entry| entry.clone_ref(py));
-        let config = self.config.clone();
+        let ws_entry = self
+            .ws_entry
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|entry| entry.clone_ref(py));
+        let config = self.config.lock().unwrap().clone();
+        let problem_details = config.problem_details;
+        let mut shutdown_rx = self.shutdown_rx.clone();
         let mut builder = tokio::runtime::Builder::new_multi_thread();
         // Handler execution is GIL-serialized Python; many tokio threads
         // only thrash the GIL. Default 1 per worker process (measured
@@ -544,23 +614,41 @@ impl CoreServer {
         builder.enable_all();
         py.detach(move || -> PyResult<()> {
             pyo3_async_runtimes::tokio::init(builder);
-            let router = Arc::new(build_router(routes, http_entry, ws_entry)?);
+            let router = Arc::new(build_router(
+                routes, http_entry, ws_entry, problem_details,
+            )?);
             let address = format!("{host}:{port}");
             pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
-                let listener = if reuse_port {
-                    let addr: std::net::SocketAddr = address
-                        .parse()
-                        .map_err(|e| PyRuntimeError::new_err(format!("addr {address}: {e}")))?;
-                    darter_core::server::reuseport_listener(addr)
-                        .map_err(|e| PyRuntimeError::new_err(format!("bind {address}: {e}")))?
-                } else {
-                    tokio::net::TcpListener::bind(&address)
+                // One bind path: shared listen backlog (4096) with or
+                // without SO_REUSEPORT. A hostname (not an IP literal)
+                // falls back to tokio's bind, which resolves it, at
+                // tokio's default backlog.
+                let listener = match address.parse::<std::net::SocketAddr>() {
+                    Ok(addr) => darter_core::server::bind_listener(addr, reuse_port)
+                        .map_err(|e| {
+                            PyRuntimeError::new_err(format!("bind {address}: {e}"))
+                        })?,
+                    Err(_) if reuse_port => {
+                        return Err(PyRuntimeError::new_err(format!(
+                            "addr {address}: SO_REUSEPORT workers need an IP literal"
+                        )));
+                    }
+                    Err(_) => tokio::net::TcpListener::bind(&address)
                         .await
-                        .map_err(|e| PyRuntimeError::new_err(format!("bind {address}: {e}")))?
+                        .map_err(|e| {
+                            PyRuntimeError::new_err(format!("bind {address}: {e}"))
+                        })?,
                 };
-                darter_core::server::serve(listener, router, config)
-                    .await
-                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+                darter_core::server::serve_with_shutdown(
+                    listener, router, config,
+                    async move {
+                        if !*shutdown_rx.borrow() {
+                            let _ = shutdown_rx.changed().await;
+                        }
+                    },
+                )
+                .await
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))
             })
         })
     }
@@ -575,6 +663,7 @@ fn build_router(
     routes: Vec<RouteTuple>,
     http_entry: Py<PyAny>,
     ws_entry: Option<Py<PyAny>>,
+    problem_details: bool,
 ) -> PyResult<Router> {
     let mut router = Router::new();
     let http_handler: BoxedHandler = Arc::new(move |request: Request| {
@@ -584,7 +673,13 @@ fn build_router(
                 Ok(response) => response,
                 Err(err) => {
                     Python::attach(|py| err.print(py));
-                    Response::new(500).json("{\"error\":\"Internal Server Error\"}")
+                    Response::new(500).with_bytes(
+                        darter_core::server::error_content_type(problem_details),
+                        darter_core::server::error_body(
+                            problem_details, 500, "Internal Server Error", None,
+                        )
+                        .into_bytes(),
+                    )
                 }
             }
         })

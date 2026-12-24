@@ -321,25 +321,31 @@ async def send_file(request: Request, path: str, *,
                     filename: str | None = None,
                     media_type: str | None = None,
                     download: bool = False,
-                    chunk_size: int = 256 * 1024) -> Response:
-    """Streaming file response. Honors a single `Range` header with 206."""
+                    chunk_size: int = 256 * 1024,
+                    headers: dict[str, str] | None = None,
+                    honor_range: bool = True) -> Response:
+    """Streaming file response. Honors a single `Range` header with
+    206 (unless honor_range=False, e.g. a failed If-Range check).
+    Extra ``headers`` (cache-control, etag, ...) merge over defaults."""
     from .http import Response  # local import to avoid cycles
 
     size = os.path.getsize(path)
     content_type = media_type or guess_type(path)
-    headers: dict[str, str] = {"accept-ranges": "bytes"}
+    headers = {"accept-ranges": "bytes", **(headers or {})}
     disposition_name = filename or os.path.basename(path)
     if download:
         headers["content-disposition"] = f'attachment; filename="{disposition_name}"'
 
     start, end = 0, size - 1
     status = 200
-    range_header = request.headers.get("range")
+    range_header = request.headers.get("range") if honor_range else None
     if range_header:
         parsed = _parse_range(range_header, size)
         if parsed is None:
-            response = Response(b"", status=416,
-                                headers={"content-range": f"bytes */{size}"})
+            response = Response(
+                b"", status=416,
+                headers={**headers,
+                         "content-range": f"bytes */{size}"})
             return response
         start, end = parsed
         status = 206

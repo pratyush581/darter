@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability (private)
+    url: https://github.com/pratyush581/darter/security/advisories/new
+    about: Report security problems privately — never in a public issue. See SECURITY.md.
+  - name: Documentation
+    url: https://pratyush581.github.io/darter/
+    about: Tutorial, API reference, FAQ/migration, and the honest status ledger.
+  - name: Honest status ledger
+    url: https://pratyush581.github.io/darter/status/
+    about: Shipped vs partial vs planned — check here before filing a missing-feature issue.

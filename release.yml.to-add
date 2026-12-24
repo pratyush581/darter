@@ -1,0 +1,170 @@
+# Release workflow — NOT YET ACTIVE. Adapted from the rich-rs /
+# PyO3 maturin-action release flow (build wheels per platform with
+# maturin-action, build the sdist, attach everything to a GitHub
+# Release, upload to PyPI with twine).
+#
+# To publish the first release (v0.1.0), in order:
+#   1. Move this file to .github/workflows/release.yml (and commit it
+#      on main). Nothing runs while it sits in the repo root.
+#   2. Create the PyPI project/token: the name "darter" was verified
+#      free on PyPI on 2026-12-23. Create an API token scoped to the
+#      project (first upload needs an account-scoped token; narrow it
+#      to the project afterwards) and add it as the repository secret
+#      PYPI_API_TOKEN (Settings -> Secrets and variables -> Actions).
+#      Never commit the token.
+#   3. Confirm the version is 0.1.0 in BOTH pyproject.toml files
+#      (repo root and crates/darter-py/) and Cargo.toml
+#      [workspace.package], and that CHANGELOG.md has the release
+#      section. The verify job below fails the run if the tag does
+#      not match.
+#   4. Tag and push:  git tag v0.1.0 && git push origin v0.1.0
+#      That builds abi3 wheels (one per platform, Python >=3.10) for
+#      macOS aarch64, Linux x86_64, Linux aarch64 and Windows x86_64,
+#      plus the sdist, creates the GitHub Release with all artifacts
+#      attached, and uploads them to PyPI with twine.
+#   5. After it lands: verify `pip install darter` in a clean venv
+#      per platform you can, check app.has_rust_core(), then update
+#      the README PyPI badge/install note and docs/status.md (the
+#      linux/aarch64 wheel is unverified until this first release
+#      actually builds it — see docs/ecs.md Graviton caveat).
+#
+# Do NOT also upload the root pyproject's setuptools wheel/sdist:
+# same name+version, pure-Python (no Rust core), and the sdist
+# filename collides with the maturin sdist. PyPI gets exactly the
+# maturin artifacts built here. The root pyproject is for
+# editable/dev installs.
+#
+# Local dry run (no publish):
+#   maturin sdist -m crates/darter-py/Cargo.toml --out dist
+#   maturin build --release -m crates/darter-py/Cargo.toml --out dist
+#   twine check dist/*
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  verify-version:
+    name: Tag matches package version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check tag == version in both pyprojects + Cargo.toml
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          python3 - "$tag" <<'EOF'
+          import re, sys
+          tag = sys.argv[1]
+          for path in ("pyproject.toml", "crates/darter-py/pyproject.toml",
+                       "Cargo.toml"):
+              text = open(path).read()
+              match = re.search(r'^version = "([^"]+)"', text, re.M)
+              assert match, f"no version in {path}"
+              assert match.group(1) == tag, \
+                  f"{path} version {match.group(1)} != tag {tag}"
+          print(f"version {tag} consistent")
+          EOF
+
+  linux:
+    name: Wheels (linux ${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64, aarch64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: auto
+          args: --release --out dist -m crates/darter-py/Cargo.toml --interpreter python3.10
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-linux-${{ matrix.target }}
+          path: dist/*.whl
+
+  macos:
+    name: Wheels (macos aarch64)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: aarch64-apple-darwin
+          args: --release --out dist -m crates/darter-py/Cargo.toml --interpreter python3.10
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos-aarch64
+          path: dist/*.whl
+
+  windows:
+    name: Wheels (windows x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: x86_64-pc-windows-msvc
+          args: --release --out dist -m crates/darter-py/Cargo.toml --interpreter python3.10
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-windows-x86_64
+          path: dist/*.whl
+
+  sdist:
+    name: Source distribution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist -m crates/darter-py/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+
+  release:
+    name: GitHub Release + PyPI upload
+    needs: [verify-version, linux, macos, windows, sdist]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: List artifacts
+        run: ls -la dist
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: twine check
+        run: |
+          pip install twine
+          twine check dist/*
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "darter ${GITHUB_REF_NAME}" \
+            --generate-notes
+      - name: Upload to PyPI
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+        run: twine upload --non-interactive dist/*

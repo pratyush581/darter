@@ -6,6 +6,20 @@ You write the function; Darter reads its parameters, calls it, and turns its ret
 !!! tip "What this means"
     No classes, no registration boilerplate, no response objects required. Annotate a parameter `int` and Darter converts the text from the URL for you — or replies `400` if it cannot.
 
+## How do I…? (the short answers)
+
+| Question | Answer |
+|---|---|
+| Add an endpoint? | `@app.get("/path")` (or post/put/patch/delete) on a function |
+| Get a value from the URL path? | `{user_id}` in the path + `user_id: int` parameter |
+| Get a query value (`?limit=3`)? | A parameter with a default: `limit: int = 10` |
+| Read headers/cookies/body? | Take `request`: `request.header(...)`, `request.cookies`, `await request.json()`. Or typed injection: `darter.Header()` / `darter.Cookie()` (Phase 4) |
+| Validate a JSON body? | Annotate a parameter with a dataclass/TypedDict/pydantic/msgspec model — 422 on bad input, handler never runs |
+| Return JSON / text / a status code? | Return a `dict` / `str` / `(201, {...})` tuple |
+| Return an error? | `raise darter.NotFound("...")` (or the matching exception) — see [Middleware & errors](middleware-errors.md) |
+| Build a URL for a named route? | `app.router.url_for("user", user_id=42)` (there is no `app.url_for`) |
+| Group routes like FastAPI's `APIRouter`? | Not built in: register from helper functions that take `app`, or mount everything under `App(prefix="/api")` |
+
 ## Basic example
 
 ```python
@@ -30,7 +44,11 @@ Three kinds of parameter are filled in automatically:
 - **Query parameters** — `limit` and `q` come from `?limit=3&q=hi`; the default is used when absent.
 - **The request** — a parameter named `request`, or annotated `Request`, receives the whole request object.
 
-Headers, cookies and the body are read off `request`; there is no parameter injection for them.
+Headers and cookies can also be injected as typed parameters with
+`darter.Header()` / `darter.Cookie()` (Phase 4), and a JSON body as a
+validated model parameter — see
+[Depends & validation](depends-validation.md). Reading them off `request`
+always works.
 
 ## Methods and route options
 
@@ -107,6 +125,6 @@ Parameter conversion supports `int`, `float`, `bool` (`true/1/yes/on/false/0/no/
 - **Expecting `{id:int}` converters, wildcards or catch-alls.** They do not exist; conversion comes from the parameter annotation.
 - **`methods="GET"`** — a bare string iterates character by character. Always pass a tuple: `methods=("GET",)`.
 - **`app.url_for(...)`** — there is no such method; use `app.router.url_for(...)`.
-- **Expecting built-in CORS.** Darter has none — write it as middleware. OpenAPI generation and request-body model validation do exist (see API reference).
+- **Writing your own CORS middleware.** CORS is built in: `app.add_cors(allow_origins=[...])` (Phase 4) — see [Battle-ready](battle-ready.md#cors).
 - **Bad JSON is a `500`, not a `400`.** `request.json()` raises `json.JSONDecodeError`, which is not mapped. Catch it if clients may send invalid JSON.
 - **Multi-value query params** (`?tag=a&tag=b`) collapse to the last value; there is no list form.

@@ -1,0 +1,57 @@
+/* Darter docs polish: landing hero + cards. Palette stays Material teal /
+   deep-orange so light/dark both work without custom colour variables. */
+
+.darter-hero {
+  text-align: center;
+  padding: 2.2rem 1rem 1.2rem;
+}
+.darter-hero .darter-hero__bolt {
+  font-size: 2.6rem;
+  line-height: 1;
+}
+.darter-hero h1 {
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  margin: 0.4rem 0 0.2rem;
+}
+.darter-hero .darter-hero__tagline {
+  font-size: 1.15rem;
+  opacity: 0.85;
+  max-width: 44rem;
+  margin: 0 auto 1rem;
+}
+.darter-hero .md-button {
+  margin: 0.2rem 0.3rem;
+}
+.darter-hero .darter-hero__badges {
+  margin-top: 1rem;
+  font-size: 0.85rem;
+  opacity: 0.8;
+}
+.darter-hero .darter-hero__badges img {
+  vertical-align: middle;
+}
+
+/* Benchmark strip on the landing page */
+.darter-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+  gap: 0.8rem;
+  margin: 1.2rem 0;
+  text-align: center;
+}
+.darter-stats .darter-stat {
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 0.6rem;
+  padding: 0.9rem 0.5rem;
+}
+.darter-stats .darter-stat__num {
+  display: block;
+  font-size: 1.5rem;
+  font-weight: 800;
+  color: var(--md-primary-fg-color);
+}
+.darter-stats .darter-stat__label {
+  font-size: 0.8rem;
+  opacity: 0.8;
+}

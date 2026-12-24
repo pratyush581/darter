@@ -6,6 +6,15 @@ Static routes pre-build those responses once, so serving them costs almost nothi
 !!! tip "What this means"
     No handler runs, no middleware runs, no dependency is resolved — the pre-built bytes go straight out. On the Rust engine the response is served without crossing into Python at all. This is the cheapest route Darter has; use it for anything constant.
 
+## How do I…? (the short answers)
+
+| Question | Answer |
+|---|---|
+| Add a health check for my load balancer/container? | `app.health_route()` → `GET /healthz` `{"status": "ok"}` |
+| Serve a fixed version/config payload cheaply? | `@app.static("/version")` or `app.static_route("/version", {...})` |
+| Serve files from a directory? | Not this — a normal route + `await darter.send_file(...)` ([uploads & downloads](uploads-downloads.md)) |
+| Protect a static route with auth? | You can't: middleware/DI don't run. If it needs auth, it's a normal handler |
+
 ## Basic example
 
 ```python

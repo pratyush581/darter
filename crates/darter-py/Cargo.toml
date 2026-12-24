@@ -3,6 +3,10 @@ name = "darter-py"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+readme.workspace = true
 description = "Python bindings for the Darter web framework (PyO3)."
 
 [lib]

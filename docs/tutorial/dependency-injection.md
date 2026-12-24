@@ -6,6 +6,38 @@ You register how to build each thing once, and every handler that asks for that 
 !!! tip "What this means"
     Handlers stay free of construction code and global singletons. In tests you swap the real database for a fake with one `app.override(...)` call, without touching handler code.
 
+## How do I…? / Which form do I use?
+
+Darter has two injection styles. Pick by *lifecycle* (how long the thing
+lives and whether it needs cleanup), not by taste:
+
+| I need… | Use | Why |
+|---|---|---|
+| One shared pool/client for the whole app | `app.provide(Database, factory, scope="app")` + `db: Database` | Built once, cached, shared |
+| A fresh object per request, shared within that request | `app.provide(Service, factory, scope="request")` | Built once per request |
+| A brand-new object every time it's asked for | `scope="transient"` | Never cached |
+| Something that must be **closed/released** after the request (session, transaction, lock) | `darter.Depends(factory)` with a generator `yield` | Teardown runs even if the handler raises — see [Depends & validation](depends-validation.md#generator-teardown) |
+| A value computed from the request (current user from a token) | `darter.Depends(get_current_user)` | The factory can take `request` and other dependencies (nesting) |
+| To fake a dependency in tests | `app.override(Database, lambda: FakeDatabase())` | Swap without touching handlers; reset after |
+
+```mermaid
+flowchart LR
+    subgraph once["scope=app: built once"]
+        P[Pool / client]
+    end
+    subgraph perreq["per request"]
+        S[Session via Depends<br/>yield + teardown]
+        U[Current user via Depends]
+    end
+    H[Handler] --> P
+    H --> S
+    H --> U
+    S --> P
+```
+
+The pattern that scales: **pools are app-scoped providers; borrowing from
+the pool is a per-request `Depends` generator.**
+
 ## Basic example
 
 ```python
@@ -60,7 +92,22 @@ app.override(Database, lambda: FakeDatabase())        # tests
 app.providers.reset_overrides()
 ```
 
-`app.override(Type, factory)` replaces the provider until you reset it. With `scope=None` (the default) it inherits the registered provider's scope; if nothing was registered, it defaults to `"request"`. Note the reset lives on `app.providers` — there is no `app.reset_overrides()`.
+`app.override(Type, factory)` replaces the provider until you reset it. With `scope=None` (the default) it inherits the registered provider's scope; if nothing was registered, it defaults to `"request"`. Note the reset lives on `app.providers` — there is no `app.reset_overrides()`. Always reset, even when the test fails, or the fake leaks into the next test:
+
+```python
+def test_with_fake_db():
+    app.override(Database, lambda: FakeDatabase())
+    try:
+        ...                      # drive the app with TestClient
+    finally:
+        app.providers.reset_overrides()
+```
+
+Overrides apply to provider/`DI(...)` injection by type. There is no
+equivalent one-call override for a `Depends(factory)` function — if a
+factory must be faked in tests, have it resolve through a provided type
+(so `app.override` can swap that), rather than constructing the real thing
+directly.
 
 ## Async factories
 
@@ -79,15 +126,15 @@ With `scope="app"` this runs once, on first use. Combined with `DI(Database, laz
 
 ## Advanced / internals
 
-- Resolution order per parameter: path capture → `Request` → `DI(...)` marker → provider-by-type → query value → default. So a path parameter named like your dependency still wins.
+- Resolution order per parameter: path capture → `Request` → `Depends`/`DI(...)` marker → `Header()`/`Cookie()` marker → body model → provider-by-type → query value → default. So a path parameter named like your dependency still wins.
 - String annotations (e.g. under `from __future__ import annotations`) are matched to providers by class `__name__` as a fallback.
 - `app.providers` is the registry object (`darter.di.Providers`): `register`, `override`, `reset_overrides`, `knows(type_)`, and `async resolve(type_, request_cache)`. You rarely need it directly, but it is there for frameworks built on Darter.
 - App-scoped instances are per worker process. With `workers>1` each worker builds its own pool — size pools accordingly.
 
 ## Common mistakes
 
-- **Expecting a dependency graph.** Factories take zero arguments; there is no nested resolution. A factory that needs another service constructs or fetches it itself, as in `lambda: Service(Database())` above.
-- **Expecting teardown/cleanup hooks.** There are none. If a request-scoped object holds resources, close it in the handler (e.g. `try/finally`).
+- **Expecting provider factories to nest.** `app.provide(...)` factories take zero arguments. Nesting and generator teardown live in `Depends(factory)` — a factory may declare its own `Depends(...)` parameters and `yield` with cleanup after it. See [Depends & validation](depends-validation.md).
+- **Closing request-scoped resources by hand** when a `Depends` generator factory would do it reliably (teardown runs even when the handler raises).
 - **`Annotated[Database, DI(...)]`** is not supported. Use the marker as the default value, or a bare annotation.
 - **Forgetting to await a lazy dependency.** `db` is a proxy until `db = await db`; calling methods on it before awaiting will not do what you expect.
 - **Using `DI(...)` with nothing registered.** That raises `ProviderError` at request time and surfaces as a `500` — register every type you inject.

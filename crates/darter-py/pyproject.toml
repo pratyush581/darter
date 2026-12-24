@@ -5,12 +5,50 @@ build-backend = "maturin"
 [project]
 name = "darter"
 version = "0.1.0"
-description = "Darter: small, fast, dead-easy async web framework (Rust core)."
+description = "A small, fast, dead-easy async web framework for Python: HTTP, websockets, SSE, uploads, DI, config, with a Rust core."
+readme = { file = "../../README.md", content-type = "text/markdown" }
 requires-python = ">=3.10"
+license = { text = "MIT" }
+license-files = ["LICENSE"]  # copy of repo-root LICENSE; keep in sync
+authors = [{ name = "Darter contributors" }]
+keywords = ["web", "framework", "asyncio", "websocket", "sse", "http", "rust", "openapi"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Web Environment",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
+    "Topic :: Software Development :: Libraries :: Application Frameworks",
+]
 dependencies = [
     "tomli>=2; python_version < '3.11'",
     "msgspec>=0.18",
 ]
+
+[project.optional-dependencies]
+yaml = ["PyYAML>=6.0"]
+templates = ["jinja2>=3.1"]
+
+[project.urls]
+Homepage = "https://pratyush581.github.io/darter/"
+Documentation = "https://pratyush581.github.io/darter/"
+Repository = "https://github.com/pratyush581/darter"
+Issues = "https://github.com/pratyush581/darter/issues"
+Changelog = "https://github.com/pratyush581/darter/blob/main/CHANGELOG.md"
+
+[project.scripts]
+darter = "darter.cli:main"
 
 [tool.maturin]
 # The extension is installed as darter._core next to the pure-Python package.
@@ -19,3 +57,5 @@ features = ["pyo3/extension-module"]
 # Ship the pure-Python darter/ package (repo root) in the same wheel,
 # with the extension inside it as darter/_core.*.so.
 python-source = "../.."
+# Never ship bytecode caches that happen to sit in the source tree.
+exclude = ["**/__pycache__/**", "**/*.pyc"]

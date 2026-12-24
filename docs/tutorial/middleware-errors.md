@@ -1,10 +1,37 @@
-# Middleware, errors, and logging
+# Middleware & errors
 
 Middleware wraps every request: code that runs before and after your handler, for cross-cutting concerns like auth checks and response headers.
 Error handlers turn exceptions into responses, so handlers can `raise` instead of building error replies.
 
 !!! tip "What this means"
     Write the check once in middleware instead of in every handler, and `raise darter.NotFound("no such user")` instead of returning error dicts by hand. Darter maps the exception to the right status and JSON body.
+
+## How do I…? (the short answers)
+
+| Question | Answer |
+|---|---|
+| Run code before/after every HTTP handler? | `@app.middleware` — code before `await next_call()` runs on the way in, after it on the way out |
+| Reject a request early (auth, rate limit)? | Return/raise *without* calling `next_call()` (short-circuit), or protect per-route with `Depends` — see [protecting a route](battle-ready.md#protecting-a-route-end-to-end) |
+| Add a header to every response? | Middleware: get the response from `next_call()`, append the header, return it (example below) |
+| Pass data from middleware to the handler? | `request.state["user"] = ...` (a plain dict) |
+| Return a 404/401/403 with a message? | `raise darter.NotFound("...")` / `Unauthorized` / `Forbidden` |
+| Map my own exception type to a response? | `@app.error(MyError)` handler returning `(status, payload)` |
+| What does the client receive on error? | RFC 7807 problem details JSON (`type`/`title`/`status`/`detail`/`instance`) by default |
+
+```mermaid
+flowchart LR
+    C[Client] --> M1[Middleware 1<br/>first registered = outermost]
+    M1 --> M2[Middleware 2]
+    M2 --> H[Handler]
+    H --> M2
+    M2 --> M1
+    M1 --> C
+```
+
+The onion rule: first registered sees the request first and the response
+last. Middleware runs for dispatched HTTP routes only — **not** websockets,
+static routes, or automatic 404/405s — so websocket auth checks belong
+inside the websocket handler.
 
 ## Middleware: basic example
 
@@ -27,7 +54,7 @@ A middleware receives `(request, next_call)`. `await next_call()` runs the rest 
 !!! tip "What this means"
     Think of middleware as layers of an onion around your handler: first registered, first to see the request, last to see the response.
 
-There is **no built-in middleware** — no CORS, auth, or gzip ships with Darter. A CORS middleware, for example, is yours to write (set `access-control-allow-origin` on the response, and handle preflight with an explicit `@app.options` route if needed).
+CORS is built in — `app.add_cors(allow_origins=[...])`, preflight included (see [Battle-ready](battle-ready.md#cors)). So are request-id, gzip and rate-limit middleware (`app.add_request_id()`, `app.add_gzip()`, `app.add_rate_limit(...)`) and auth enforcement helpers (`darter.api_key_dependency` / `bearer_dependency` as `Depends` factories; security *schemes* document auth in OpenAPI — see [Battle-ready](battle-ready.md#security-schemes)). All of it is in [CLI, lifespan & modern apps](modern-apps.md).
 
 Middleware runs only for dispatched HTTP routes: **not** for websockets, static routes, or the automatic `404`/`405`/`OPTIONS` responses.
 
@@ -58,10 +85,11 @@ Built-in HTTP exceptions, all importable from `darter`:
 | `MethodNotAllowed` | 405 |
 | `PayloadTooLarge` | 413 |
 | `UnsupportedMediaType` | 415 |
+| `ValidationError` | 422 |
 | `ServiceUnavailable` | 503 |
 | `HTTPError(message, status=..., headers=...)` | Any status you pass |
 
-The default body is `{"error": message}` JSON with the exception's status and headers. An unhandled non-HTTP exception becomes `500 {"error": "Internal Server Error"}` and is logged — or re-raised when the app runs with `debug=True`, which is what you want in development. A custom handler that itself raises also degrades to a logged `500`. Custom handlers for `NotFound`/`MethodNotAllowed` do apply to the automatic 404/405 responses, even though middleware does not run for them.
+The default body is an [RFC 7807 problem-details](battle-ready.md#problem-details-rfc-7807) document (`application/problem+json`: `type`/`title`/`status`/`detail`/`instance`) with the exception's status and headers; `App(problem_details=False)` restores the legacy `{"error": message}` shape. An unhandled non-HTTP exception becomes a generic `500` problem (internals logged, never leaked) — or re-raised when the app runs with `debug=True`, which is what you want in development. A custom handler that itself raises also degrades to a logged `500`. Custom handlers for `NotFound`/`MethodNotAllowed` do apply to the automatic 404/405 responses, even though middleware does not run for them.
 
 ## Logging
 
@@ -83,7 +111,7 @@ app.logger.info("example_ready", hint="try /ws/demo")
 !!! warning "The access log is off by default"
     Per-request log lines only appear if you opt in with `access_log=...`, the `access_log` config key, or the `DARTER_ACCESS_LOG` environment variable (precedence: argument > env > config > off). Static routes, 404/405s, and websocket connections never produce an access line.
 
-`app.logger` also offers `.debug/.warning/.error(event, **fields)` and `.bind(**fields)` for a child logger with fields attached to every record.
+`app.logger` also offers `.debug/.warning/.error(event, **fields)`, `.bind(**fields)` child loggers, and request-context binding (`bind_context` / `logger.context(...)`) that follows handlers, DI and `app.spawn` background tasks. Full guide: [Logging](logging.md).
 
 ## Common mistakes
 

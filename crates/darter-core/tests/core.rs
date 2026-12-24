@@ -479,6 +479,56 @@ fn router_route_ids_static_and_trie_precedence() {
     }
 }
 
+#[test]
+fn router_catchall_precedence() {
+    let mut router = Router::new();
+    let catchall_id = router.add("GET", "/static/{file_path:path}", |_| async move {
+        Response::new(200).text("catchall")
+    });
+    let param_id = router.add("GET", "/static/{name}", |_| async move {
+        Response::new(200).text("param")
+    });
+    let literal_id = router.add("GET", "/static/logo.png", |_| async move {
+        Response::new(200).text("literal")
+    });
+    // Nested path and mount root hit the catch-all.
+    for (path, captured) in [
+        ("/static/css/site.css", "css/site.css"),
+        ("/static", ""),
+        ("/static/", ""),
+    ] {
+        match router.resolve("GET", path) {
+            Resolution::Match(id, _, params) => {
+                assert_eq!(id, catchall_id, "{path}");
+                assert_eq!(
+                    params,
+                    vec![("file_path".into(), captured.into())],
+                    "{path}"
+                );
+            }
+            other => panic!("expected catchall for {path}, got {other:?}"),
+        }
+    }
+    // Param and literal beat the catch-all.
+    match router.resolve("GET", "/static/readme") {
+        Resolution::Match(id, _, _) => assert_eq!(id, param_id),
+        other => panic!("expected param, got {other:?}"),
+    }
+    match router.resolve("GET", "/static/logo.png") {
+        Resolution::Match(id, _, _) => assert_eq!(id, literal_id),
+        other => panic!("expected literal, got {other:?}"),
+    }
+    // HEAD falls back to the GET catch-all; POST is a 405.
+    assert!(matches!(
+        router.resolve("HEAD", "/static/a/b"),
+        Resolution::Match(id, _, _) if id == catchall_id
+    ));
+    assert!(matches!(
+        router.resolve("POST", "/static/a/b"),
+        Resolution::MethodNotAllowed(_)
+    ));
+}
+
 #[tokio::test]
 async fn static_route_and_reuseport_workers() -> Result<()> {
     // Two SO_REUSEPORT listeners on one port, each serving: the kernel
@@ -528,5 +578,109 @@ async fn static_route_and_reuseport_workers() -> Result<()> {
         assert!(text.ends_with(r#"{"status":"ok"}"#), "{text}");
         assert!(text.contains("date: "), "{text}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn problem_details_and_graceful_drain() -> Result<()> {
+    let mut router = Router::new();
+    router.add("GET", "/slow", |_| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        Response::new(200).text("done")
+    });
+    router.add("POST", "/echo", |req| async move {
+        Response::new(200).with_bytes("application/octet-stream", req.body)
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(darter_core::server::serve_with_shutdown(
+        listener,
+        Arc::new(router),
+        ServerConfig {
+            max_body: 8,
+            shutdown_timeout: std::time::Duration::from_secs(5),
+            ..Default::default()
+        },
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+
+    // Core-generated errors are RFC 7807 problem details.
+    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    sock.write_all(b"GET /missing HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n")
+        .await?;
+    let mut buf = Vec::new();
+    sock.read_to_end(&mut buf).await?;
+    let text = String::from_utf8_lossy(&buf);
+    assert!(text.starts_with("HTTP/1.1 404"), "{text}");
+    assert!(text.contains("content-type: application/problem+json"), "{text}");
+    assert!(text.contains(r#""title":"Not Found""#), "{text}");
+    assert!(text.contains(r#""instance":"/missing""#), "{text}");
+
+    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    sock.write_all(
+        b"POST /echo HTTP/1.1\r\nhost: x\r\ncontent-length: 20\r\nconnection: close\r\n\r\n01234567890123456789",
+    )
+    .await?;
+    let mut buf = Vec::new();
+    sock.read_to_end(&mut buf).await?;
+    let text = String::from_utf8_lossy(&buf);
+    assert!(text.starts_with("HTTP/1.1 413"), "{text}");
+    assert!(text.contains(r#""title":"Payload Too Large""#), "{text}");
+
+    // Idle keep-alive connection: must not block the drain.
+    let mut idle = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    idle.write_all(b"GET /slow HTTP/1.1\r\nhost: x\r\n\r\n").await?;
+    // In-flight slow request on another connection.
+    let slow = tokio::spawn(async move {
+        let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        sock.write_all(b"GET /slow HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        sock.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let started = std::time::Instant::now();
+    shutdown_tx.send(()).unwrap();
+    let slow_text = slow.await.unwrap();
+    assert!(slow_text.starts_with("HTTP/1.1 200"), "{slow_text}");
+    assert!(slow_text.ends_with("done"), "{slow_text}");
+    // The idle connection also had a slow request in flight; it drains too.
+    let mut buf = Vec::new();
+    idle.read_to_end(&mut buf).await?;
+    assert!(String::from_utf8_lossy(&buf).contains("done"));
+    tokio::time::timeout(std::time::Duration::from_secs(3), server)
+        .await
+        .expect("server drained promptly")
+        .unwrap()?;
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    // Listener is closed.
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn bind_listener_backlog_and_serve() -> Result<()> {
+    // Both bind paths share the 4096 backlog (tokio bind defaults to
+    // 1024, asyncio to 100; a burst past the backlog drops SYNs).
+    assert_eq!(darter_core::server::LISTEN_BACKLOG, 4096);
+    let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = probe.local_addr()?;
+    drop(probe);
+    let listener = darter_core::server::bind_listener(addr, false)?;
+    // Pending handshakes queue in the backlog before any accept:
+    // 256 connects complete against the listening socket alone.
+    let mut pending = Vec::new();
+    for _ in 0..256 {
+        pending.push(tokio::net::TcpStream::connect(addr).await?);
+    }
+    drop(pending);
+    drop(listener);
     Ok(())
 }
