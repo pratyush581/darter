@@ -693,8 +693,10 @@ app.providers.reset_overrides().
 
 ## Absences (do not code against these)
 
-No OpenAPI/Swagger generation or docs UI. No request-body model
-validation (pydantic/dataclass/DTO), no response_model. No CORS/auth/
+OpenAPI 3.1 + Swagger/ReDoc exist (/openapi.json, /docs, /redoc;
+docs=False disables; no DTO/Scalar/security schemes). Body-model
+validation exists (dataclass/TypedDict/pydantic/msgspec, 422); no
+response_model. No CORS/auth/
 session-cookie/gzip — no built-in middleware, not ASGI. No
 on_shutdown/lifespan (only on_start). No app.url_for (router.url_for),
 no APIRouter/Router/Controller grouping or includes. No wildcard/
@@ -706,16 +708,16 @@ or cross-worker session backend. No in-process TLS/HTTP2 server
 (proxy in front). Guards (Litestar) do not exist; check in middleware
 or handler, raise Unauthorized/Forbidden.
 
-Migration shorthand: FastAPI Depends -> provide+DI/annotation; pydantic
-body -> await request.json() manual; APIRouter -> not yet, flat App;
+Migration shorthand: FastAPI Depends -> Depends/provide+DI/annotation;
+pydantic body -> model param (validated); APIRouter -> not yet, flat App;
 BackgroundTasks -> app.spawn; HTTPException -> HTTPError subclasses;
 FileResponse -> await send_file; StreamingResponse -> async-gen return
 / Response.stream / @app.sse; uvicorn --workers -> app.run(workers=N).
 Litestar Provide -> provide; {id:int} -> {id} + annotation; DTO ->
-manual json; Controller/Router -> not yet; guards -> middleware checks.
+model param; Controller/Router -> not yet; guards -> middleware checks.
 
-When NOT to use darter: need OpenAPI/generated clients; declarative
-body validation as correctness boundary; ASGI middleware ecosystem;
+When NOT to use darter: need DTOs/generated clients; ASGI middleware
+ecosystem;
 route grouping/wildcards at scale; shutdown/lifespan teardown; durable
 cross-worker state; in-process TLS/HTTP2 or ASGI deployment; mature
 battle-tested framework today (v0.1.0 alpha, per-engine partials in
@@ -724,8 +726,9 @@ status page, scale numbers unproven).
 ## Benchmarks (recorded, with method)
 
 Hello-JSON, keep-alive, access log off everywhere, same handler shape.
-Recorded 2026-12-23, Phase 2: 4-core VM, Python 3.12, darter Rust core
-release abi3 wheel, FastAPI/Litestar on uvicorn, client
+Recorded 2026-12-23, Phase 3: 4-core VM, Python 3.12, darter Rust core
+release abi3 wheel, FastAPI/Litestar on uvicorn[standard]
+(httptools+uvloop), client
 benchmarks/run.py asyncio 50 keep-alive connections, 5s measured after
 1s warmup, 0 errors every row. Same-box client+server: comparisons,
 not ceilings; Python client saturates at high RPS. For ceilings use
@@ -736,22 +739,25 @@ smoke: `python benchmarks/smoke.py` (loopback, understates capacity).
 
 | Case | req/s | p50 | p99 |
 |---|---:|---:|---:|
-| darter `/` workers=1 | 7,824 | 4.66ms | 35.63ms |
-| darter `/` workers=4 | 11,200 | 1.86ms | 60.25ms |
-| darter `/healthz` static workers=1 | 48,460 | 0.83ms | 12.76ms |
-| darter `/healthz` static workers=4 | 44,123 | 0.86ms | 15.97ms |
-| darter `/users/42?limit=10` workers=1 | 7,757 | 5.16ms | 28.24ms |
-| FastAPI `/` workers=1 | 8,713 | 5.47ms | 9.27ms |
-| FastAPI `/` workers=4 | 9,894 | 3.95ms | 48.72ms |
-| Litestar `/` workers=1 | 13,414 | 3.18ms | 12.23ms |
-| Litestar `/` workers=4 | 12,240 | 1.51ms | 63.10ms |
+| darter `/` workers=1 | 22,191 | 1.65ms | 22.44ms |
+| darter `/` workers=4 | 22,147 | 0.92ms | 58.33ms |
+| darter `/healthz` static workers=1 | 49,104 | 0.83ms | 8.44ms |
+| darter `/healthz` static workers=4 | 43,455 | 0.87ms | 13.76ms |
+| darter `/users/42?limit=10` workers=1 | 23,064 | 1.85ms | 13.62ms |
+| darter `POST /echo` workers=1 | 11,703 | 4.14ms | 12.93ms |
+| FastAPI `/` workers=1 | 8,250 | 5.54ms | 9.83ms |
+| FastAPI `/` workers=4 | 8,635 | 2.31ms | 64.51ms |
+| FastAPI `/users/42` workers=1 | 5,547 | 7.87ms | 27.20ms |
+| FastAPI `POST /echo` workers=1 | 6,759 | 6.91ms | 11.63ms |
+| Litestar `/` workers=1 | 14,792 | 3.12ms | 6.05ms |
+| Litestar `/` workers=4 | 13,006 | 1.12ms | 63.75ms |
+| Litestar `/users/42` workers=1 | 12,512 | 3.73ms | 6.95ms |
+| Litestar `POST /echo` workers=1 | 9,966 | 4.52ms | 8.89ms |
 
-Honest read: Python-handler path darter is FastAPI-class, behind
-Litestar (costs: background asyncio loop + GIL per worker, stdlib json,
-per-request coroutine scheduling across bridge; workers help darter
-most, +43% at 4). Static fast path ~6x handler path at workers=1;
-workers=4 gains nothing there (client saturated; 48k is floor not
-ceiling). p99 noisy on shared VM. Nothing near 1M req/s; no
+Honest read: handler path beats Litestar same-method (+50% hello,
++84% param, +17% echo; Litestar p99 better). Static fast path
+client-bound (49k floor not ceiling). p99 noisy on shared VM.
+Nothing near 1M req/s; no
 Python-per-request design will be; fast path is only route to that
 class and needs real load tool + NIC. 500K-1M connections unproven.
 
