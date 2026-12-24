@@ -120,8 +120,9 @@ Invariants worth knowing before you change anything:
    are not capacity ceilings; say so. No number without its method, and
    no extrapolating to 1M req/s or 500K connections from a laptop run.
 5. **Never invent API surface in docs.** Document absences as absences
-   (no OpenAPI, no body validation, no CORS, no `on_shutdown`, no
-   `app.url_for`, no wildcard routes) rather than implying FastAPI parity.
+   (no CORS, no `on_shutdown`, no `app.url_for`, no wildcard routes)
+   rather than implying FastAPI parity. OpenAPI/body validation exist —
+   don't document them as absent either.
    Signatures in `docs/api.md` are exact, defaults included; if you change
    a signature, update the reference in the same PR.
 6. **Keep the footprint tiny.** No new runtime dependencies without a

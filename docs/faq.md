@@ -42,16 +42,20 @@ Measured 2026-12-23 on a 4-core VM, hello-JSON, keep-alive, access log off,
 
 | Case | req/s |
 |---|---:|
-| darter `/` workers=1 | 7,824 |
-| darter `/` workers=4 | 11,200 |
-| darter `/healthz` static workers=1 | 48,460 |
-| FastAPI `/` workers=1 | 8,713 |
-| Litestar `/` workers=1 | 13,414 |
+| darter `/` workers=1 | 22,191 |
+| darter `/users/42?limit=10` workers=1 | 23,064 |
+| darter `POST /echo` workers=1 | 11,703 |
+| darter `/healthz` static workers=1 | 49,104 |
+| FastAPI `/` workers=1 | 8,250 |
+| Litestar `/` workers=1 | 14,792 |
+| Litestar `/users/42` workers=1 | 12,512 |
+| Litestar `POST /echo` workers=1 | 9,966 |
 
-Honest read: on the Python-handler path darter is in FastAPI's class and
-still behind Litestar; the Rust static fast path (`app.health_route()`,
-`app.static_route(...)`, `@app.static(...)`) is ~6× the handler path and
-client-bound in that run, so 48k is a floor, not a ceiling. No
+Honest read (Phase 3 run): the Python-handler path beats Litestar
+same-method (+50% hello, +84% param, +17% echo; Litestar p99 better);
+the Rust static fast path (`app.health_route()`, `app.static_route(...)`,
+`@app.static(...)`) is client-bound in that run, so 49k is a floor, not
+a ceiling. No
 Python-handler-per-request design does 1M req/s/box; trivial Rust-served
 routes are the only path to that class of number, and it is not yet proven
 with a real load tool from another box. The 500K–1M connection numbers are
@@ -168,8 +172,10 @@ not passed to the Rust core from Python.
 
 ### Is there CORS / auth / OpenAPI / a shutdown hook?
 
-No. There is no built-in middleware at all (no CORS, auth, session-cookie,
-or gzip), no OpenAPI/Swagger generation, no `on_shutdown`/lifespan hook
+OpenAPI yes: 3.1 schema at `/openapi.json`, Swagger UI at `/docs`,
+ReDoc at `/redoc` (on by default, `App(docs=False)` disables). But there
+is no built-in middleware at all (no CORS, auth, session-cookie,
+or gzip), and no `on_shutdown`/lifespan hook
 (only `@app.on_start`), no `app.url_for` (use `app.router.url_for`), and no
 wildcard/catch-all routes. Middleware you write yourself runs only for
 dispatched HTTP routes — not websockets, static routes, or 404/405s.

@@ -531,15 +531,13 @@ benchmark run recorded in `benchmarks/README.md`:
   bridge still holds its mutex across a blocking `recv`, so concurrent
   send/pause during a pending receive can stall — still partial.
 
-Benchmark headline (same 4-core box, Python asyncio client, 50 conns, 5s;
-client-bound, see `benchmarks/README.md` for method): darter hello-JSON
-7,824 req/s workers=1, 11,200 workers=4; FastAPI 8,713 / 9,894; Litestar
-13,414 / 12,240; darter static `/healthz` 48,460 workers=1 (workers=4 no
-gain — the client is the bottleneck there). Honest read: the Python-
-handler path is now in FastAPI's class but still behind Litestar; the
-remaining costs are the single background asyncio loop + GIL per worker
-and stdlib `json`. The static fast path is ~6x the handler path even
-with a Python client measuring it.
+Benchmark headline at Phase 2 (superseded by Phase 3 below; same 4-core
+box, Python asyncio client, 50 conns, 5s, client-bound — see
+`benchmarks/README.md` for method and both recorded runs): handler path
+was FastAPI-class, behind Litestar; static fast path ~6x handler path.
+Phase 3 headline: darter `/` 22,191 req/s workers=1 vs Litestar 14,792,
+param route 23,064 vs 12,512, echo 11,703 vs 9,966, static `/healthz`
+49,104 (client-bound floor).
 
 ## README claims vs reality, in one place
 

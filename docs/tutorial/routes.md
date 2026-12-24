@@ -107,6 +107,6 @@ Parameter conversion supports `int`, `float`, `bool` (`true/1/yes/on/false/0/no/
 - **Expecting `{id:int}` converters, wildcards or catch-alls.** They do not exist; conversion comes from the parameter annotation.
 - **`methods="GET"`** — a bare string iterates character by character. Always pass a tuple: `methods=("GET",)`.
 - **`app.url_for(...)`** — there is no such method; use `app.router.url_for(...)`.
-- **Expecting OpenAPI generation, request-body validation, or built-in CORS.** Darter has none of these. Validate `await request.json()` yourself, and write CORS as middleware if you need it.
+- **Expecting built-in CORS.** Darter has none — write it as middleware. OpenAPI generation and request-body model validation do exist (see API reference).
 - **Bad JSON is a `500`, not a `400`.** `request.json()` raises `json.JSONDecodeError`, which is not mapped. Catch it if clients may send invalid JSON.
 - **Multi-value query params** (`?tag=a&tag=b`) collapse to the last value; there is no list form.

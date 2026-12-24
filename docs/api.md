@@ -2,8 +2,9 @@
 
 Hand-written reference for darter 0.1.0 (Python ≥ 3.10). Signatures below are
 exact, including defaults. Anything not listed here does not exist — in
-particular there is **no OpenAPI/docs generation, no request-body model
-validation, no CORS (or any built-in middleware), no `on_shutdown` hook, no
+particular OpenAPI 3.1 + Swagger/ReDoc and request-body model validation
+(dataclass/TypedDict/pydantic/msgspec params, 422 on failure) ARE built in;
+there is **no CORS (or any built-in middleware), no `on_shutdown` hook, no
 `app.url_for`, and no wildcard/catch-all routes**. See
 [Absences](#absences) for the full list, and [Status](status.md) for what is
 shipped vs partial per engine.
@@ -1174,10 +1175,10 @@ app.logger.info("example_ready", hint="try /ws/demo")
 
 Deliberate or not-yet-built — do not code against these:
 
-- No OpenAPI/Swagger generation or interactive docs.
-- No request-body model validation (no pydantic/dataclass body params);
-  `await request.json()` + your own checks. Invalid JSON is a 500 unless
-  you catch `json.JSONDecodeError`.
+- OpenAPI has no DTO layer, Scalar UI, or security schemes (schema +
+  Swagger/ReDoc only).
+- Body validation covers model params only; untyped handlers still do
+  `await request.json()` + their own checks.
 - No CORS, auth, session-cookie, or gzip middleware — no built-in
   middleware at all.
 - No `on_shutdown`/lifespan hook (only `@app.on_start`).

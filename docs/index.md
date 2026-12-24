@@ -78,7 +78,7 @@ a `dict` sends JSON. No classes to subclass, no request/response plumbing.
 - **Dead-easy by design.** Declarative upload limits, type-hint DI, config
   files with env overrides. If it needs a paragraph to explain, it's wrong.
 - **Honest numbers.** [Benchmarks](benchmarks.md) publish method, hardware
-  and caveats — including where Litestar beats us today.
+  and caveats — including where we still lose (Litestar's p99, TLS/HTTP2, maturity).
 
 !!! warning "Honest limits (v0.1, alpha)"
     OpenAPI 3.1 + Swagger UI at `/docs` and body-model validation are built in; no TLS/HTTP2 yet.
