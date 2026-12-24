@@ -24,9 +24,19 @@ uploads/downloads (declarative limits, Range). Built for an agentic chat
 app: long-lived sessions, streamed LLM tokens, event-sourced resume
 after drops, tiered load shedding.
 
-Install from a checkout: `pip install -e '.[yaml,dev]'`; optional Rust
-wheel: `maturin build -m crates/darter-py/Cargo.toml`. Tests:
-`python -m pytest -q` (not bare pytest). Lint: `ruff check darter tests`;
+Install uv-first: `uv add darter` / `uv add 'darter[yaml]'` / pin
+`uv add 'darter>=0.1,<0.2'` (~=0.1.0), run `uv run app.py`; Poetry
+`poetry add darter` + `poetry run python app.py`; pip
+`pip install darter` + `python app.py`. pyproject PEP621
+dependencies=["darter>=0.1,<0.2"] (extras "darter[yaml]>=0.1,<0.2");
+Poetry darter={version="^0.1.0",extras=["yaml"]}. PyPI pending: checkout
+`uv sync --extra dev --extra yaml`; optional Rust wheel from source:
+`maturin build -m crates/darter-py/Cargo.toml`. Docker: build
+ghcr.io/astral-sh/uv:python3.12-bookworm-slim, cache mount
+/root/.cache/uv, `uv sync --frozen --no-install-project --no-dev` then
+`uv sync --frozen --no-dev`, runtime python:3.12-slim non-root venv on
+PATH. Alpine/musl: manylinux wheel cannot load -> pure-Python fallback,
+check app.has_rust_core(). Tests: `uv run pytest -q`. Lint: `ruff check darter tests`;
 types: `mypy darter`; Rust: `cargo test --workspace --all-targets`,
 `cargo clippy --workspace --all-targets -- -D warnings`; docs:
 `mkdocs build --strict`. No runtime dependencies on Python >= 3.11;
@@ -70,9 +80,19 @@ class App:
                  config_schema: Any = None, *,
                  max_body: int = DEFAULT_MAX_BODY,   # 1*1024*1024
                  log_level: str | None = None,
+                 log_format: str | None = None,   # "json"|"pretty"
                  access_log: bool | float | str | None = None,
                  log_sink: Callable[[dict[str, Any]], None] | None = None,
-                 debug: bool = False) -> None
+                 debug: bool = False,
+                 title: str = "Darter", version: str = "0.1.0",
+                 description: str | None = None, docs: bool = True,
+                 openapi_path="/openapi.json", docs_path="/docs",
+                 redoc_path="/redoc",
+                 # Phase 4:
+                 problem_details: bool = True,
+                 prefix: str | None = None, root_path: str | None = None,
+                 env: str | None = None,
+                 request_timeout: float | None = None) -> None
     def run(self, host: str = "127.0.0.1", port: int = 8000,
             workers: int = 1) -> None            # blocking; workers NOT kw-only
     async def serve(self, host: str = "127.0.0.1", port: int = 8000, *,
@@ -97,7 +117,18 @@ class App:
   workers>1 = SO_REUSEPORT processes, shared-nothing.
 - serve(): ALWAYS Python engine; runs on_start, starts scheduler,
   returns asyncio.Server; caller closes it. Tests: serve("127.0.0.1", 0).
-- on_start: decorator, sync/async zero-arg. NO on_shutdown/lifespan.
+- on_start/on_startup/on_shutdown: decorators, sync/async zero-arg.
+  App(lifespan=asynccontextmanager) (takes app or nothing; yield dict ->
+  app.state). Order/worker: lifespan enter -> startup -> serve -> drain
+  (shutdown_delay, then shutdown_timeout) -> shutdown hooks -> lifespan
+  exit -> app DI teardown. CLI: darter run app:app [--host --port
+  --workers --factory --env --app-dir --reload(dev polling *.py)].
+  Phase-4C App kwargs: lifespan, templates, proxy_headers (bool|hops),
+  health_routes, idle_timeout=65, shutdown_delay=0. Methods:
+  static_files(path, dir, index/cache_control/follow_symlinks),
+  add_middleware/add_request_id/add_gzip/add_rate_limit, render(name,
+  ctx, request=), background(task, *args). See llms.txt for signatures;
+  tutorial docs/tutorial/modern-apps.md; ECS docs/ecs.md.
 - dispatch: internal/test seam; static -> prebuilt Response, websocket
   -> None, else HTTP Response.
 - translate_error (sync) cannot run async custom handlers (default
@@ -138,7 +169,8 @@ def sse(self, path: str, **opts) -> decorator   # GET only; retry/keepalive opts
   routing). Do not reintroduce a second routing pass.
 
 Handler parameters, resolution order: path capture -> Request injection
--> DI marker -> provider-by-type -> query -> Python default -> 400
+-> Depends/DI marker -> Header()/Cookie() marker -> body model ->
+provider-by-type -> query -> Python default -> 400
 "missing parameter: x". *args/**kwargs get nothing.
 - Path/query conversion by annotation int/float/bool/str (string
   annotations and Optional[X]/X|None work); bool accepts
@@ -147,8 +179,11 @@ Handler parameters, resolution order: path capture -> Request injection
   request.query dict[str,str], last wins, blanks kept; NO multi-value.
 - Request injection: param annotated Request (or "Request"/subclass)
   any name, or unannotated param named `request`.
-- NO header/cookie/body/form parameter injection; NO body-model
-  validation. Read request.header()/cookies/json() yourself.
+- Header()/Cookie() injection (Phase 4): name maps x_request_id ->
+  X-Request-Id, alias= overrides, default= makes optional, annotation
+  conversion; missing/invalid rejected pre-handler; OpenAPI in:header/
+  cookie. Body-model validation: dataclass/TypedDict/pydantic/msgspec
+  param = validated JSON body, 422 on failure. No form param injection.
 
 Return coercion (handlers, middleware, error handlers):
 Response as-is; dict/list -> JSON 200; str -> text/plain 200;
@@ -193,7 +228,10 @@ def middleware(self, handler) -> handler   # @app.middleware, bare only
 ```
 First registered outermost; return coerced; may short-circuit. Only
 dispatched HTTP routes: not websockets, static, 404/405/auto-OPTIONS.
-NO built-in middleware: no CORS/auth/gzip/session.
+CORS built in (Phase 4): app.add_cors(allow_origins=[...],
+allow_methods, allow_headers, allow_credentials, max_age,
+expose_headers) + preflight; never "*" with credentials. No built-in
+auth/gzip/session middleware.
 
 ## Request
 
@@ -204,7 +242,7 @@ class Request:  # darter.http, top-level
                  client_addr: tuple[str, int] | None = None)
     # attrs: method (upper), path (percent-decoded, "/" if empty),
     # version, raw_query, path_params dict (raw strings), route_id,
-    # route_kwargs (unused), state dict, client_addr (None on Rust),
+    # route_kwargs (unused), state dict, client_addr (both engines),
     # app, start_time (monotonic)
     # lazy settable properties: headers->Headers, query->dict[str,str],
     # cookies->dict[str,str], body->bytes (SYNC, not awaitable)
@@ -234,13 +272,18 @@ class Response:  # darter.http, top-level
     @classmethod stream(cls, source, status=200, headers=None, content_type=None)
     @classmethod empty(cls, status=204, headers=None)
     def set_cookie(self, name, value, *, path="/", max_age=None,
-                   http_only=True, secure=False, same_site=None)
+                   expires=None, domain=None, http_only=True,
+                   secure=False, same_site=None)  # -> Response chainable
+    def delete_cookie(self, name, *, path="/", domain=None,
+                      http_only=True, secure=False, same_site=None)
+    # __init__/constructors accept background=BackgroundTask(s)
     def header(self, name) -> str | None
     # attrs: status, headers list[tuple[str,str]], body, stream
 ```
 Defaults: str -> text/plain; charset=utf-8; non-empty bytes ->
 octet-stream; empty -> no content-type; html -> text/html; charset=utf-8.
-No delete_cookie; set_cookie percent-quotes, no expires/domain.
+set_cookie percent-quotes + validates name, same_site=none needs
+secure=True; delete_cookie expires now (path/domain must match).
 TRAP: resp.stream instance attr shadows classmethod; only
 Response.stream(...) works; on streaming resp, .stream is the iterator.
 
@@ -268,7 +311,10 @@ def override(self, type_, factory, scope=None) -> None   # on App
 - Inject by annotation (db: Database; string annotation matched by
   __name__ fallback) or marker (db: Database = DI(Database)).
   Annotated[Database, DI(...)] NOT supported.
-- Factory zero-arg, sync/async. NO dependency graph, NO teardown.
+- Provider factories zero-arg, sync/async. Depends(factory) (Phase 4):
+  nesting (factory params may Depends/Request/path/query), (async)
+  generator yield-teardown after response even on error, reverse-order
+  unwind, cached per request per factory.
 - Scopes: "app" cached per app (re-provide/override evicts), "request"
   per request shared across params, "transient" every resolution.
   Unknown scope -> ProviderError.
@@ -338,8 +384,14 @@ async def send_file(request, path, *, filename=None, media_type=None,
 - stream_body=True: declarative max_size/types NOT enforced; handler
   wires UploadGuard into MultipartParser over request.body_stream().
   Connection closed after response; unread body is handler's problem.
-- NO request.multipart()/request.files/request.save_files(). Guard only
+- Buffered parts: request.parts() -> list[Part(name, filename,
+  content_type, data)] (filename=None = plain field); async for
+  name, filename, content_type, data in request.multipart() same shape.
+  Both on buffered body only. NO request.files/save_files. Guard only
   filename parts if form fields also accepted, else text fields 415.
+  Types trust claimed content-type/extension (no sniffing). No progress
+  callback: count UploadGuard.total in streaming handler, publish via
+  status endpoint/SSE/ws keyed by upload id (per-worker memory).
 - send_file MUST be awaited: `return await darter.send_file(...)`;
   un-awaited -> 200 text "<coroutine object send_file ...>".
   Streams chunk_size via asyncio.to_thread; media_type default
@@ -387,7 +439,9 @@ class WsFacade:  # darter.app, same API both engines
     async def send(self, data: str | bytes)
     async def send_json(self, value)
     async def receive(self) -> tuple
+    async def gate(self, name, timeout=None, *, data=None) -> value
     def pause(self); def unpause(self); continue_flow = unpause
+    async def gate(self, name: str, *, timeout: float) -> Any  # Phase 4
     async def close(self, code=1000, reason="")
     def join(self, room); def leave(self, room); def leave_all_rooms(self)
 ```
@@ -398,17 +452,46 @@ class WsFacade:  # darter.app, same API both engines
   ValueErrors on close — check msg[0]=="close" first. Pings auto-ponged,
   never returned. Abrupt drop ("close", 1006, "connection closed").
   Fragments merged; max message 16MiB (1009); bad UTF-8 text 1002.
+- gate(name, timeout=None, *, data=None): handler pauses exactly there.
+  Server sends {"type":"gate","name":name,"id":<per-conn seq>[,"data":data]
+  [,"timeout":secs]}; client replies {"type":"gate_response","name":name,
+  "id":seq,"value":v} and v is returned ("action" alias if no "value";
+  neither -> None; no-id reply matches oldest pending same-name gate, but
+  echo id: same-name reuse unambiguous, late replies harmless). Timeout ->
+  darter.GateTimeout (TimeoutError subclass, .name/.timeout); disconnect/
+  close while gated or gate after close -> darter.GateClosed
+  (ConnectionError subclass, .close_code/.close_reason); handler cancel
+  deregisters waiter. Unknown/late gate_response dropped, never delivered
+  to receive() (both type values reserved); ordinary msgs while gated
+  buffered in order for receive() (max 1024, then reading pauses);
+  concurrent receive() task + broadcasts keep working; while pause()d the
+  reply is unread until unpause() but timeout still fires. Sequential
+  gates incl. same name intended; concurrent gates routed by id/name.
+  name non-empty, timeout positive-or-None else ValueError. Both engines.
 - pause(): stops socket reads, receive() blocks, TCP backpressure;
   send* continue. unpause() resumes in order. Rust: fire-and-forget.
+  Flow control only; handler code keeps running.
+- gate(name, data=None, timeout=seconds) (Phase 4, BOTH engines,
+  approval pause): handler suspends exactly at await; client notified
+  {"type":"gate","name":n,"id":seq,"data":data,"timeout":s}; client
+  replies {"type":"gate_response","name":n,"id":seq,"value":v} (action
+  alias for value; echo name+id so stale answers don't resolve later
+  gates); call returns v, handler resumes exactly there (locals
+  intact). gate_response consumed by framework (not via receive());
+  other messages queue in order; broadcasts/spawn sends still flow.
+  Timeout -> darter.GateTimeout at gate line (catch, default to no);
+  disconnect while gated -> darter.GateClosed. One gate at a time per
+  handler. Answer is client input: validate it, re-check authz
+  server-side. NOT pause(): pause = slow down, gate = may I proceed.
 - Rooms sync join/leave, auto-removed at handler exit.
   await app.broadcast(room, msg, skip_slow=False): ALL members incl.
   sender, no exclude. Python: coroutine, skip_slow writes w/o drain.
   Rust: Future, skip_slow ignored, failed sends drop member. Before
   serving: RuntimeError. TRAP: broadcast engine chosen by wheel
   installed, not serving engine — wheel + app.serve() = reaches nobody.
-- Handler exceptions: Python swallows ConnectionError/
-  IncompleteReadError, others logged+closed; Rust logs
-  ws_handler_failed. Socket closed when handler returns.
+- Handler exceptions: ConnectionError (incl. GateClosed)/
+  IncompleteReadError swallowed on both engines; others logged+closed
+  (Rust: ws_handler_failed). Socket closed when handler returns.
 
 Sessions/resume (darter.sessions):
 ```python
@@ -543,27 +626,45 @@ class ErrorHandlerRegistry: register(exc_type, handler); handler_for(exc)
 exc_type must be exception class else TypeError; most specific MRO
 wins; return coerced incl (418, {...}); return None falls through
 (HTTPError default, else 500; debug re-raise); handler raising ->
-logged 500 (debug re-raise). Unhandled non-HTTP -> 500
-{"error":"Internal Server Error"} logged unhandled_error. Default body
-{"error": message} + status/headers. ConfigError, ProviderError also
-top-level.
+logged 500 (debug re-raise). Unhandled non-HTTP -> generic 500 logged
+unhandled_error (internals never leaked). Default body (Phase 4):
+RFC7807 problem details application/problem+json {type,title,status,
+detail,instance}; App(problem_details=False) -> legacy {"error": msg}.
+ConfigError, ProviderError also top-level.
 
 ## Logging
 
 ```python
 class Logger:  # darter.logs, app.logger
-    def __init__(self, name="darter", level=20, sink=None, fields=None)
-    def bind(self, **fields) -> Logger
-    def set_level(self, level); def enabled_for(self, level) -> bool
+    def __init__(self, name="darter", level=20, sink=None, fields=None,
+                 fmt=None, module_levels=None)
+    def bind(self, **fields) -> Logger          # child logger
+    def context(self, **fields)                 # with-block binding
+    def bind_context(self, **fields) -> None    # rest of request flow
+    def set_level(self, level, module=None)
+    def set_format(self, fmt); def enabled_for(self, level) -> bool
     def log(self, level, event, **fields)
-    def debug/info/warning/error(self, event, **fields)
-LEVELS = {"debug":10,"info":20,"warning":30,"error":40}; Level=int
+    def debug/info/warning/error/critical(self, event, **fields)
+LEVELS = {"debug":10,"info":20,"warning":30,"warn":30,"error":40,
+          "critical":50}; Level=int
 AccessLogSetting = bool|float
 def normalize_access_log(value); def access_log_from_env()
-def level_from_env(default="info")
+def level_from_env(default="info"); def format_from_env()
+def format_record(record, fmt="json") -> str
+def get_logger(name="darter") -> logging.Logger  # stdlib, pre-wired
+def stdlib_handler(fmt=None) -> logging.Handler
+def current_context() -> dict; def set_context(fields); def log_context(**f)
 ```
-JSON lines {"ts","level","logger","event",...fields} to stdout sync;
-sink exceptions suppressed; log_sink replaces stdout. Events:
+JSON lines {"ts","level","logger","event",...context,...fields} to
+stdout via bounded queue + writer thread (drops under pressure, never
+blocks handlers); log_format="pretty"/DARTER_LOG_FORMAT for humans;
+per-module levels DARTER_LOG_LEVEL=info,darter=debug,my.mod=warning
+(longest prefix wins; env module rules only when no custom log_sink).
+Request context auto-bound at dispatch (request_id 12hex, method,
+path); bind_context/context fields carried through handler/DI/app.spawn
+(both engines), isolated per request. Stdlib bridge get_logger/
+stdlib_handler carries same format+context. Sink exceptions suppressed;
+log_sink replaces stdout (receives dict records). Events:
 listening, unhandled_error, error_handler_failed,
 background_task_failed, scheduled_job (debug), scheduled_job_failed,
 ws_handler_failed (Rust), dispatch_failed, workers_no_fork,
@@ -674,12 +775,13 @@ app.providers.reset_overrides().
 - methods="GET" bare string iterates characters; use ("GET",).
 - request.body is sync property; await request.body() is wrong.
   request.json() invalid -> 500 unless JSONDecodeError caught.
-- resp.stream(...) fails; Response.stream(...) only. No delete_cookie.
+- resp.stream(...) fails; Response.stream(...) only.
 - stream_body=True uploads: declarative limits unenforced; wire guard.
   Buffered upload handler parsing request.body is fully in memory.
 - app.serve() with Rust wheel installed: app.broadcast reaches nobody.
-- Lazy DI proxy used without await; Annotated DI unsupported; factory
-  expecting arguments (zero-arg only); expecting DI teardown.
+- Lazy DI proxy used without await; Annotated DI unsupported; provider
+  factory expecting arguments (zero-arg only — nesting/teardown is
+  Depends(factory), generator yield exactly once).
 - Config "5" for int field fails (no coercion); extra keys silently
   ignored; app.config is None when no config given.
 - Assuming sessions/rooms/app-DI/scheduler span workers, survive
@@ -691,26 +793,78 @@ app.providers.reset_overrides().
 - Access log expected by default: it is off. Static/404/ws never log.
 - FastAPI/Litestar parity assumptions: see Absences.
 
+## Phase 4 battle-ready surface
+
+Tutorial: docs/tutorial/battle-ready.md. Env-config API is final
+(App(env=)/DARTER_ENV/{env} placeholder/deep merge).
+
+- CORS: app.add_cors(allow_origins=[...], allow_methods=[...],
+  allow_headers=[...], allow_credentials=False, max_age=600,
+  expose_headers=[...]); preflight answered by framework; matched
+  origin echoed + Vary: Origin; applies to error responses too.
+  NEVER allow_origins=["*"] with allow_credentials=True.
+- Security schemes: app.add_security_scheme(name, darter.api_key(
+  name="X-API-Key", in_="header"|"query"|"cookie", verify=None) /
+  darter.bearer(verify=None, bearer_format="JWT") /
+  darter.oauth2(authorization_url=, token_url=, scopes=, flows=,
+  verify=None)); per-route @app.get(path, security="bearer"|["oauth2"],
+  security_scopes=[...]). Lands in components.securitySchemes; Swagger
+  Authorize wired. Without verify= documents only; with verify=
+  enforces (401 problem, identity in request.state["auth"]).
+- Problem details: default RFC7807 (see Errors). Opt out
+  App(problem_details=False).
+- Health/readiness: app.health_route() /healthz static liveness;
+  /readyz + app.add_readiness_check(name, sync/async fn) — truthy ok,
+  falsy/raise = failed check by name, 503 problem; ready flips off
+  first during drain. Liveness probe -> /healthz, readiness/LB ->
+  /readyz; never restart-loop on dependency outage.
+- Graceful shutdown: SIGTERM/SIGINT -> readiness off, stop accepting,
+  drain in-flight to deadline, close, exit. Per worker process.
+- Timeouts: App(request_timeout=30) app-wide, @app.post(path,
+  timeout=120) per-route; expiry -> 504 problem + log w/ request_id.
+  Bounds ordinary handlers, not deliberate SSE/download streams.
+- Body limits: App(max_body=bytes) global 413; per-route
+  max_size="10MB"/types=[...] declarative (NOT enforced on
+  stream_body=True — wire MultipartParser+UploadGuard yourself).
+- Prefix: App(prefix="/custom") alias root_path="/custom" mounts ALL
+  routes+docs+openapi+health/readyz+ws+sse under prefix; outside
+  prefix 404; X-Forwarded-Prefix IGNORED (config, not request data).
+- Env config (final API): App(env="prod", config="config/{env}.toml")
+  or DARTER_ENV=prod (env= wins); {env} substituted; {env} with neither
+  set or missing file -> ConfigError fail-fast; DARTER_* overrides
+  DEEP-MERGE over file (nested merge, scalars/lists replace); typed
+  schema unchanged; secrets via env only. Precedence: DARTER_* >
+  env file > schema defaults.
+- Testing: darter.testing.TestClient(app) sync context manager, real
+  sockets, Python engine, ephemeral port; get/post/put/patch/delete/
+  head/request(method,...) params/json/body/headers/timeout;
+  resp.status_code/.status, .json(), .text PROPERTY, .content/.body,
+  .headers lower-cased dict. Override DI via app.override +
+  app.providers.reset_overrides().
+
 ## Absences (do not code against these)
 
 OpenAPI 3.1 + Swagger/ReDoc exist (/openapi.json, /docs, /redoc;
-docs=False disables; no DTO/Scalar/security schemes). Body-model
+docs=False disables; security schemes exist; no DTO/Scalar). Body-model
 validation exists (dataclass/TypedDict/pydantic/msgspec, 422); no
-response_model. No CORS/auth/
-session-cookie/gzip — no built-in middleware, not ASGI. No
-on_shutdown/lifespan (only on_start). No app.url_for (router.url_for),
-no APIRouter/Router/Controller grouping or includes. No wildcard/
-catch-all routes, {id:int} converters, optional segments, regex routes.
-No header/cookie/body/form param injection; no multi-value query. No
-delete_cookie/expires/domain cookie opts. No ws subprotocol/reject/
-ping on facade. No DI graph/teardown. No config coercion. No durable
+response_model. CORS + request-id/gzip/rate-limit middleware,
+lifespan/on_shutdown, CLI, background tasks, static_files +
+{name:path} catch-all, templates, cookie set/delete, api-key/bearer
+auth helpers exist; not ASGI, no user/session/JWT system. No
+app.url_for (router.url_for), no APIRouter/Router/Controller grouping
+or includes. No {id:int} converters, optional segments, regex routes.
+Header()/Cookie() injection exists; no form param injection, no
+multi-value query. Rate limit per-worker in-memory only; background
+tasks not durable. No ws
+subprotocol/reject/ping on facade. DI nesting/teardown via Depends
+exists. No config coercion. No durable
 or cross-worker session backend. No in-process TLS/HTTP2 server
 (proxy in front). Guards (Litestar) do not exist; check in middleware
 or handler, raise Unauthorized/Forbidden.
 
 Migration shorthand: FastAPI Depends -> Depends/provide+DI/annotation;
 pydantic body -> model param (validated); APIRouter -> not yet, flat App;
-BackgroundTasks -> app.spawn; HTTPException -> HTTPError subclasses;
+BackgroundTasks -> BackgroundTasks param / Response(background=) / app.spawn; HTTPException -> HTTPError subclasses;
 FileResponse -> await send_file; StreamingResponse -> async-gen return
 / Response.stream / @app.sse; uvicorn --workers -> app.run(workers=N).
 Litestar Provide -> provide; {id:int} -> {id} + annotation; DTO ->
@@ -718,7 +872,7 @@ model param; Controller/Router -> not yet; guards -> middleware checks.
 
 When NOT to use darter: need DTOs/generated clients; ASGI middleware
 ecosystem;
-route grouping/wildcards at scale; shutdown/lifespan teardown; durable
+route grouping/wildcards at scale; lifespan hooks; durable
 cross-worker state; in-process TLS/HTTP2 or ASGI deployment; mature
 battle-tested framework today (v0.1.0 alpha, per-engine partials in
 status page, scale numbers unproven).
@@ -765,9 +919,12 @@ class and needs real load tool + NIC. 500K-1M connections unproven.
 
 darter/ Python API: app.py, http.py, router.py, websocket.py, sse.py,
 files.py, di.py, config.py, runtime.py, sessions.py, errors.py,
-logs.py. crates/darter-core Rust server/http1/router/ws/sse/multipart;
+logs.py, openapi.py, testing.py. Root trust files: SECURITY.md,
+CONTRIBUTING.md, CODE_OF_CONDUCT.md, CHANGELOG.md. crates/darter-core Rust server/http1/router/ws/sse/multipart;
 crates/darter-py PyO3 bridge. tests/ pytest real sockets.
-benchmarks/ harness + README numbers. examples/chat.py. docs/ MkDocs
+benchmarks/ harness (run.py/resources.py/soak.py) + README numbers.
+examples/chat|crud_sqlite|upload_service (README+smoke_test.py).
+release.yml.to-add (inactive PyPI workflow). docs/ MkDocs
 site, status.md ledger. Invariants: route-id dispatch no double
 routing; static fast path bypasses Python; access log off default;
 same API both engines; never claim shipped without test; update

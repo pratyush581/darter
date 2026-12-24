@@ -6,6 +6,22 @@ If the client only needs to listen — token streams, progress, notifications �
 !!! tip "What this means"
     Your handler is an async generator: `yield` an event, the client receives it. Each event can carry an `id`, so when the connection drops the browser reconnects and tells you exactly where it left off.
 
+## How do I…? (the short answers)
+
+| Question | Answer |
+|---|---|
+| Stream tokens/progress to a browser? | `@app.sse("/events")` handler that `yield`s `SSEEvent`s; client uses built-in `EventSource` |
+| Resume after the connection drops, without missing events? | Give every event an `id=` (a sequence number); on reconnect read `request.last_event_id()` and replay from there — [resume](#resume-with-last-event-id) |
+| Control how fast the browser reconnects? | `retry=3000` (milliseconds) on `@app.sse(...)` |
+| Stop proxies killing an idle stream? | `keepalive=15` sends a comment heartbeat every 15 idle seconds |
+| Stream in response to a `POST` (e.g. a chat prompt)? | Return `darter.sse_response(request, source)` from a normal route — but then no automatic browser reconnect/resume |
+| Send messages *from* the client too? | That's a [WebSocket](websockets.md), not SSE. SSE is server → client only |
+
+**SSE or WebSocket?** If the client only listens (tokens, progress,
+notifications, live feeds), SSE is simpler: plain HTTP, automatic browser
+reconnect, resume built into the protocol. If the client also sends
+(chat, collaboration, approval gates), use a WebSocket.
+
 ## Basic example
 
 ```python
@@ -48,9 +64,71 @@ Responses carry `content-type: text/event-stream`, `cache-control: no-cache`, an
 
 ## Resume with Last-Event-ID
 
-When a browser's `EventSource` reconnects, it sends the last event `id` it saw as the `Last-Event-ID` header. Read it with `request.last_event_id()` and replay from there — the example above does exactly this against the session log. Darter also echoes what it saw back as an `x-last-event-id-seen` response header, handy for debugging.
+This is the feature that makes SSE worth it, so here is the whole loop:
 
-The session log (`app.sessions`) is in-memory and per worker, so resume works across client drops, not across server restarts or worker changes. See the WebSockets page for the full pattern and its limits.
+1. **Every event gets an `id`** — a sequence number that only increases
+   (`id=str(e.seq)` from the session log, or your own counter). Without
+   ids there is nothing to resume from.
+2. **The browser remembers** the last `id` it received. When the
+   connection drops, `EventSource` reconnects on its own (after the
+   `retry:` delay) and sends that id as the `Last-Event-ID` header. You
+   write no reconnect code.
+3. **Your handler reads it** with `request.last_event_id()` (`None` on a
+   fresh connect) and replays everything after it, then goes live. The
+   basic example above does exactly this against the session log. Darter
+   also echoes what it saw back as an `x-last-event-id-seen` response
+   header, handy for debugging.
+
+```mermaid
+sequenceDiagram
+    participant B as Browser EventSource
+    participant H as Your SSE handler
+    B->>H: GET /chat/s1/events
+    H->>B: id: 1, id: 2, id: 3 (data: ...)
+    Note over B,H: connection drops
+    B->>H: GET /chat/s1/events<br/>Last-Event-ID: 3 (automatic)
+    H->>B: replay id: 4, 5, then live events
+```
+
+### Replay, then keep streaming live
+
+The basic example replays the log and ends. A live stream replays, then
+tails the log for new events. The cursor pattern below handles both, and
+the seam between replay and live (events appended while you were replaying
+are picked up by the next pass — no gap, no duplicate, because the cursor
+only moves forward):
+
+```python
+import asyncio
+
+import darter
+
+app = darter.App()
+
+@app.sse("/chat/{session_id}/events", retry=3000, keepalive=15)
+async def events(request, session_id: str):
+    cursor = int(request.last_event_id() or 0)
+    while True:
+        batch = app.sessions.events(session_id, after_seq=cursor)
+        for e in batch:
+            cursor = e.seq
+            yield darter.SSEEvent(data=e.data, event=e.type, id=str(e.seq))
+        if not batch:
+            await asyncio.sleep(0.5)    # idle: keepalive covers the wire
+```
+
+Polling the in-memory log every half second is fine at this scale; if you
+need instant fan-out to many listeners, feed handlers from your own
+`asyncio.Queue`s and use the session log only as the replay source. Either
+way: append to the log *before* yielding live, or a reconnecting client can
+miss the event you just sent.
+
+The session log (`app.sessions`) is in-memory and per worker, so resume
+works across client drops, not across server restarts or worker changes:
+after a restart the log is empty and a client resuming from `Last-Event-ID:
+500` gets only new events. See the
+[WebSockets page](websockets.md#resume-after-a-drop-the-session-log) for
+the full pattern and its limits.
 
 ## Streaming from a normal route
 
@@ -78,6 +156,13 @@ source.onerror = () => { /* browser retries after the retry: delay */ };
 ```
 
 Named events (`SSEEvent(event="token", ...)`) arrive via `addEventListener("token", ...)`; unnamed events arrive via `source.onmessage`. The `if (e.data)` guard filters the empty first event that `retry=` produces.
+
+Two `EventSource` limits to plan around: it only does `GET`, and it cannot
+set custom headers — so no `Authorization: Bearer ...` from the browser.
+Authenticate SSE with a cookie (same-origin `EventSource` sends cookies),
+or use `fetch` + a stream reader for the `POST`/`sse_response` form and
+implement reconnect + `Last-Event-ID` yourself. Never put a long-lived
+token in the URL query string; URLs end up in logs.
 
 ## Advanced / internals
 

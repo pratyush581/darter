@@ -3,6 +3,10 @@ name = "darter-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+readme.workspace = true
 description = "Darter web framework core: HTTP/1.1 server, router, websocket, SSE, multipart."
 
 [dependencies]

@@ -3,6 +3,9 @@
 - connect/accept, send/receive, close codes, ping/pong (auto-pong)
 - pause()/unpause() flow control: while paused we stop reading the socket, so
   TCP backpressure pushes back on the client while sends keep flowing
+- gate(name, timeout=None): pause the handler exactly there until the
+  client answers (implemented in darter.app.WsFacade over send/receive, so
+  both engines inherit it; wire format documented there)
 - resume after drop: sessions in darter.sessions replay missed events by
   cursor; see examples/chat.py
 - rooms with broadcast, and middleware
@@ -18,7 +21,48 @@ from typing import Any
 
 from ._json import dumps as _json_dumps
 
-__all__ = ["Rooms", "WebSocket", "websocket_accept_key"]
+__all__ = [
+    "GateClosed",
+    "GateTimeout",
+    "Rooms",
+    "WebSocket",
+    "websocket_accept_key",
+]
+
+
+class GateTimeout(TimeoutError):
+    """``ws.gate(name, timeout=...)`` expired with no client response.
+
+    A ``TimeoutError`` subclass, so ``except TimeoutError`` also catches it.
+    The gate is fully deregistered before this is raised: a response that
+    arrives afterwards is late and ignored (it cannot resume a later gate
+    that echoes the gate ``id``; see ``WsFacade.gate``).
+    """
+
+    def __init__(self, name: str, timeout: float) -> None:
+        super().__init__(f"gate {name!r} timed out after {timeout} seconds")
+        self.name = name
+        self.timeout = timeout
+
+
+class GateClosed(ConnectionError):
+    """The connection closed (or was closed) while ``ws.gate(...)`` waited,
+    or gate was called on an already-closed connection.
+
+    A ``ConnectionError`` subclass, so existing disconnect handling
+    (``except ConnectionError``) covers it. ``close_code``/``close_reason``
+    carry the websocket close that ended the wait (1006 for an abrupt
+    drop with no close frame).
+    """
+
+    def __init__(self, name: str, close_code: int = 1006,
+                 close_reason: str = "") -> None:
+        detail = f" ({close_code} {close_reason})" if close_reason else \
+            f" ({close_code})"
+        super().__init__(f"connection closed while waiting at gate {name!r}{detail}")
+        self.name = name
+        self.close_code = close_code
+        self.close_reason = close_reason
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 

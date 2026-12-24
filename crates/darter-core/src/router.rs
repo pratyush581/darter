@@ -1,4 +1,6 @@
-//! Routing with `{param}` captures.
+//! Routing with `{param}` captures and a final `{name:path}` catch-all
+//! (captures the remaining path, possibly empty; literal and
+//! single-segment param routes beat it for the same path).
 //!
 //! Lookup is not a linear scan:
 //! - literal-only routes live in a hash map keyed by `(method, path)`;
@@ -54,6 +56,7 @@ impl StaticResponse {
 pub enum Seg {
     Lit(String),
     Param(String),
+    CatchAll(String),
 }
 
 enum RouteKind {
@@ -120,6 +123,7 @@ struct Node {
     literal: HashMap<String, Node>,
     param: Option<Box<Node>>,
     terminal: Vec<usize>,
+    catchall: Vec<usize>,
 }
 
 impl Node {
@@ -138,6 +142,7 @@ impl Node {
                 .param
                 .get_or_insert_with(|| Box::new(Node::default()))
                 .insert(&segments[1..], route_id),
+            Seg::CatchAll(_) => self.catchall.push(route_id),
         }
     }
 
@@ -151,6 +156,11 @@ impl Node {
             for &id in &self.terminal {
                 out.push((id, captures.clone()));
             }
+            for &id in &self.catchall {
+                let mut captured = captures.clone();
+                captured.push(String::new());
+                out.push((id, captured));
+            }
             return;
         }
         if let Some(child) = self.literal.get(parts[0]) {
@@ -162,6 +172,12 @@ impl Node {
                 child.collect(&parts[1..], captures, out);
                 captures.pop();
             }
+        }
+        // Catch-all last: literal/param matches deeper in the trie win.
+        for &id in &self.catchall {
+            let mut captured = captures.clone();
+            captured.push(parts.join("/"));
+            out.push((id, captured));
         }
     }
 }
@@ -193,7 +209,7 @@ impl Router {
         let param_names = segments
             .iter()
             .filter_map(|seg| match seg {
-                Seg::Param(name) => Some(name.clone()),
+                Seg::Param(name) | Seg::CatchAll(name) => Some(name.clone()),
                 Seg::Lit(_) => None,
             })
             .collect::<Vec<_>>();
@@ -315,17 +331,29 @@ impl Router {
 }
 
 fn compile_path(path: &str) -> Vec<Seg> {
+    let parts: Vec<&str> = path.split('/').collect();
     let mut segments = Vec::new();
-    for part in path.split('/') {
+    for (index, part) in parts.iter().enumerate() {
         let trimmed = part.trim_matches(|c| c == '{' || c == '}');
-        if part.starts_with('{')
+        let is_param = part.starts_with('{')
             && part.ends_with('}')
             && part.len() > 2
             && !trimmed.contains('{')
-            && !trimmed.contains('}')
-        {
+            && !trimmed.contains('}');
+        if is_param && index == parts.len() - 1 {
+            if let Some(name) = trimmed.strip_suffix(":path") {
+                if !name.is_empty() && !name.contains(':') {
+                    segments.push(Seg::CatchAll(name.to_string()));
+                    continue;
+                }
+            }
+        }
+        if is_param && !trimmed.contains(':') {
             segments.push(Seg::Param(trimmed.to_string()));
         } else {
+            // Unknown converters / non-final catch-alls are literal
+            // segments here; the Python layer rejects them at
+            // registration, so App users never reach this.
             segments.push(Seg::Lit(part.to_string()));
         }
     }

@@ -38,12 +38,21 @@ pub async fn read_head<R: AsyncRead + Unpin>(
     reader: &mut ConnReader<R>,
     limits: &HeadLimits,
 ) -> io::Result<Option<Head>> {
-    let mut line: Vec<u8> = Vec::with_capacity(128);
-    if !reader.read_line_into(limits.max_line, &mut line).await? {
+    read_head_into(reader, limits, &mut Vec::with_capacity(128)).await
+}
+
+/// `read_head` with a caller-owned line scratch buffer, reused across
+/// keep-alive requests on one connection.
+pub async fn read_head_into<R: AsyncRead + Unpin>(
+    reader: &mut ConnReader<R>,
+    limits: &HeadLimits,
+    line: &mut Vec<u8>,
+) -> io::Result<Option<Head>> {
+    if !reader.read_line_into(limits.max_line, line).await? {
         return Ok(None);
     }
     let (method, target, version) = {
-        let text = String::from_utf8_lossy(&line);
+        let text = String::from_utf8_lossy(line);
         let mut parts = text.trim().split(' ');
         match (parts.next(), parts.next(), parts.next(), parts.next()) {
             (Some(method), Some(target), Some(version), None) => {
@@ -60,14 +69,14 @@ pub async fn read_head<R: AsyncRead + Unpin>(
     let mut headers = HeaderList::new();
     let mut terminated = false;
     for _ in 0..=limits.max_headers {
-        if !reader.read_line_into(limits.max_line, &mut line).await? {
+        if !reader.read_line_into(limits.max_line, line).await? {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof in headers"));
         }
         if line.is_empty() || line == b"\r" {
             terminated = true;
             break;
         }
-        let text = String::from_utf8_lossy(&line);
+        let text = String::from_utf8_lossy(line);
         match text.split_once(':') {
             Some((name, value)) if !name.trim().is_empty() => {
                 headers.push((name.trim().to_string(), value.trim().to_string()))
@@ -325,9 +334,47 @@ pub async fn write_response<W: AsyncWrite + Unpin>(
     keep_alive: bool,
     head_only: bool,
 ) -> io::Result<()> {
-    let mut head = format!("HTTP/1.1 {} {}\r\n", response.status, reason(response.status));
-    head.push_str("server: darter\r\n");
-    head.push_str(&format!("date: {}\r\n", http_date()));
+    write_response_with_shutdown(
+        writer, response, keep_alive, head_only, None,
+        &mut String::with_capacity(256),
+    )
+    .await
+}
+
+/// `write_response` with a caller-owned head scratch buffer, reused
+/// across keep-alive requests on one connection.
+pub async fn write_response_into<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    response: &mut Response,
+    keep_alive: bool,
+    head_only: bool,
+    head: &mut String,
+) -> io::Result<()> {
+    write_response_with_shutdown(
+        writer, response, keep_alive, head_only, None, head,
+    )
+    .await
+}
+
+/// Like [`write_response`]; when the shutdown watch flips while a
+/// streamed body is being written, the stream is terminated cleanly
+/// (final 0-chunk) instead of being cut mid-frame, so SSE clients see
+/// a clean end during graceful shutdown.
+pub async fn write_response_with_shutdown<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    response: &mut Response,
+    keep_alive: bool,
+    head_only: bool,
+    mut shutdown_rx: Option<&mut tokio::sync::watch::Receiver<bool>>,
+    head: &mut String,
+) -> io::Result<()> {
+    use std::fmt::Write as _;
+    head.clear();
+    let _ = write!(head, "HTTP/1.1 {} {}\r\n", response.status,
+                   reason(response.status));
+    head.push_str("server: darter\r\ndate: ");
+    push_http_date(head);
+    head.push_str("\r\n");
 
     let has_header = |name: &str| {
         response
@@ -349,12 +396,12 @@ pub async fn write_response<W: AsyncWrite + Unpin>(
         }
         Body::Bytes(bytes) => {
             if !no_body_status && !has_header("content-length") {
-                head.push_str(&format!("content-length: {}\r\n", bytes.len()));
+                let _ = write!(head, "content-length: {}\r\n", bytes.len());
             }
         }
         Body::Shared(bytes) => {
             if !no_body_status && !has_header("content-length") {
-                head.push_str(&format!("content-length: {}\r\n", bytes.len()));
+                let _ = write!(head, "content-length: {}\r\n", bytes.len());
             }
         }
         Body::Empty => {
@@ -403,7 +450,20 @@ pub async fn write_response<W: AsyncWrite + Unpin>(
     }
     match &mut response.body {
         Body::Stream(source) => {
-            while let Some(item) = source.next_chunk().await {
+            loop {
+                let next = source.next_chunk();
+                tokio::pin!(next);
+                let item = match shutdown_rx.as_deref_mut() {
+                    Some(rx) if !*rx.borrow() => {
+                        tokio::select! {
+                            item = &mut next => item,
+                            _ = rx.changed() => None,
+                        }
+                    }
+                    Some(_) => None, // shutdown already signalled
+                    None => next.await,
+                };
+                let Some(item) = item else { break };
                 let chunk = item?;
                 if chunk.is_empty() {
                     continue;
@@ -447,27 +507,37 @@ async fn write_chunk<W: AsyncWrite + Unpin>(
     writer.flush().await
 }
 
-pub fn http_date() -> String {
-    // RFC 7231 date without pulling chrono. Cached at 1s granularity:
-    // formatting civil-from-days per response is wasted work when the
-    // header only changes once a second.
+thread_local! {
+    /// RFC 7231 date cached at 1s granularity, per thread: formatting
+    /// civil-from-days per response is wasted work when the header
+    /// only changes once a second, and a thread-local avoids the
+    /// mutex + String clone a shared cache paid per response.
+    static DATE_CACHE: std::cell::RefCell<(u64, String)> =
+        const { std::cell::RefCell::new((0, String::new())) };
+}
+
+fn with_http_date<R>(f: impl FnOnce(&str) -> R) -> R {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<(u64, String)>> =
-        std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new((0, String::new())));
-    if let Ok(guard) = cache.lock() {
-        if guard.0 == now && !guard.1.is_empty() {
-            return guard.1.clone();
+    DATE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.0 != now || cache.1.is_empty() {
+            cache.0 = now;
+            cache.1 = format_http_date(now);
         }
-    }
-    let formatted = format_http_date(now);
-    if let Ok(mut guard) = cache.lock() {
-        *guard = (now, formatted.clone());
-    }
-    formatted
+        f(&cache.1)
+    })
+}
+
+pub fn http_date() -> String {
+    with_http_date(|date| date.to_string())
+}
+
+/// Append the cached Date value to `out` without cloning it.
+pub fn push_http_date(out: &mut String) {
+    with_http_date(|date| out.push_str(date))
 }
 
 fn format_http_date(now: u64) -> String {

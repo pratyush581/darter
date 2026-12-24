@@ -1,74 +1,128 @@
 site_name: Darter
-site_description: A small, fast, dead-easy async web framework for Python — Rust core, websockets/SSE/uploads first-class.
+site_description: >-
+  Darter — a small, fast, dead-easy async web framework for Python.
+  FastAPI/Litestar ergonomics, a Rust core, websockets/SSE/uploads
+  first-class, OpenAPI 3.1, honest benchmarks.
 site_url: https://pratyush581.github.io/darter/
 repo_url: https://github.com/pratyush581/darter
 repo_name: pratyush581/darter
 edit_uri: edit/main/docs/
-copyright: MIT License
+copyright: >-
+  Copyright © 2026 Darter contributors · MIT License ·
+  <a href="https://github.com/pratyush581/darter/blob/main/SECURITY.md">Security</a> ·
+  <a href="https://github.com/pratyush581/darter/blob/main/CHANGELOG.md">Changelog</a>
 
 theme:
   name: material
+  custom_dir: docs/overrides
+  language: en
+  logo: assets/logo.svg
+  favicon: assets/favicon.svg
+  font:
+    text: Inter
+    code: JetBrains Mono
+  icon:
+    repo: fontawesome/brands/github
+    edit: material/pencil
+    view: material/eye
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
       primary: teal
       accent: deep orange
-      toggle: {icon: material/brightness-7, name: Switch to dark mode}
+      toggle: {icon: material/weather-night, name: Switch to dark mode}
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
       primary: teal
       accent: deep orange
-      toggle: {icon: material/brightness-4, name: Switch to light mode}
+      toggle: {icon: material/weather-sunny, name: Switch to light mode}
   features:
-    - navigation.tabs
-    - navigation.sections
-    - navigation.top
-    - navigation.footer
-    - search.suggest
-    - search.highlight
-    - content.code.copy
+    - announce.dismiss
+    - content.action.edit
+    - content.action.view
     - content.code.annotate
+    - content.code.copy
+    - content.tabs.link
+    - navigation.expand
+    - navigation.footer
+    - navigation.indexes
+    - navigation.path
+    - navigation.sections
+    - navigation.tabs
+    - navigation.top
+    - navigation.tracking
+    - search.highlight
+    - search.share
+    - search.suggest
     - toc.follow
 
+extra_css:
+  - stylesheets/extra.css
+
 markdown_extensions:
+  - abbr
   - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc: {permalink: true}
   - pymdownx.details
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.keys
+  - pymdownx.mark
+  - pymdownx.snippets
   - pymdownx.superfences:
       custom_fences:
         - name: mermaid
           class: mermaid
           format: !!python/name:pymdownx.superfences.fence_code_format
   - pymdownx.tabbed: {alternate_style: true}
-  - pymdownx.highlight: {anchor_linenums: true}
-  - pymdownx.inlinehilite
-  - tables
-  - toc: {permalink: true}
-  - attr_list
-  - md_in_html
+  - pymdownx.tasklist: {custom_checkbox: true}
+  - pymdownx.tilde
 
 nav:
   - Home: index.md
   - Tutorial:
       - Routes & parameters: tutorial/routes.md
       - Dependency injection: tutorial/dependency-injection.md
-      - Config: tutorial/config.md
+      - Depends & validation: tutorial/depends-validation.md
+      - Config & environments: tutorial/config.md
+      - OpenAPI & docs UI: tutorial/openapi.md
+      - Logging: tutorial/logging.md
+      - Middleware & errors: tutorial/middleware-errors.md
+      - Battle-ready (CORS, security, health): tutorial/battle-ready.md
+      - CLI, lifespan & modern apps: tutorial/modern-apps.md
+      - Testing: tutorial/testing.md
       - Uploads & downloads: tutorial/uploads-downloads.md
       - Websockets: tutorial/websockets.md
       - Server-Sent Events: tutorial/sse.md
-      - Middleware & errors: tutorial/middleware-errors.md
       - Background jobs & resilience: tutorial/background-jobs.md
       - Static fast path: tutorial/static-fast-path.md
       - Workers & scaling: tutorial/workers-scaling.md
   - Concepts & architecture: concepts.md
   - Docker: docker.md
-  - DX audit vs Litestar: dx-audit.md
+  - ECS Fargate: ecs.md
   - Benchmarks: benchmarks.md
   - API reference: api.md
   - FAQ & migration: faq.md
+  - DX audit vs Litestar: dx-audit.md
   - Status (honest): status.md
   - Contributing: contributing.md
 
 extra:
+  generator: false
   social:
     - icon: fontawesome/brands/github
       link: https://github.com/pratyush581/darter
+      name: Darter on GitHub
+  # Social/OG meta is emitted from site_description + site_url by Material;
+  # keep the description above as the single source for cards/search.

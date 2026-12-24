@@ -51,9 +51,13 @@ class TestClient:
         http_server = getattr(self.app, "_server", None)
         if http_server is not None:
             http_server.close_connections()
-        scheduler = getattr(self.app, "scheduler", None)
-        if scheduler is not None:
-            await scheduler.stop()
+        app_shutdown = getattr(self.app, "shutdown", None)
+        if app_shutdown is not None:
+            await app_shutdown(timeout=0)
+        else:
+            scheduler = getattr(self.app, "scheduler", None)
+            if scheduler is not None:
+                await scheduler.stop()
         self._server.close()
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self._server.wait_closed(), timeout=5)

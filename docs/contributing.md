@@ -5,6 +5,9 @@ engine that is also the reference implementation. Contributions are welcome;
 the bar is honesty: claims in code, docs, and benchmarks must be verified,
 not asserted.
 
+!!! note "Canonical version"
+    The canonical contributing guide is [`CONTRIBUTING.md`](https://github.com/pratyush581/darter/blob/main/CONTRIBUTING.md) in the repo root (with the [Code of Conduct](https://github.com/pratyush581/darter/blob/main/CODE_OF_CONDUCT.md) and [security policy](https://github.com/pratyush581/darter/blob/main/SECURITY.md)). This page mirrors it for the docs site.
+
 ## Setup
 
 Requirements: Python ≥ 3.10. Rust (stable, with clippy) only if you touch
@@ -15,9 +18,10 @@ suite run without it.
 git clone https://github.com/pratyush581/darter
 cd darter
 python -m venv .venv && . .venv/bin/activate
-pip install -e '.[yaml,dev]'     # editable install + YAML extra + dev tools
+uv sync --extra yaml --extra dev  # editable install + YAML extra + dev tools
+# (pip alternative: pip install -e '.[yaml,dev]')
 python -m pytest -q              # Python engine test suite
-python examples/chat.py          # the agentic chat example
+python examples/chat/app.py          # the agentic chat example
 ```
 
 To build the Rust core wheel (maturin, abi3):
@@ -70,7 +74,7 @@ crates/darter-core/   Rust core: server, http1, router, ws, sse, multipart
 crates/darter-py/     PyO3 bindings: Rust event loop calling Python handlers
 tests/                pytest suite (real sockets, Python engine via app.serve)
 benchmarks/           hello-JSON comparison harness + recorded numbers
-examples/chat.py      agentic chat example (ws + SSE + upload + resume)
+examples/chat/app.py      agentic chat example (ws + SSE + upload + resume)
 docs/                 MkDocs site; status.md is the honest-state ledger
 ```
 
@@ -120,9 +124,12 @@ Invariants worth knowing before you change anything:
    are not capacity ceilings; say so. No number without its method, and
    no extrapolating to 1M req/s or 500K connections from a laptop run.
 5. **Never invent API surface in docs.** Document absences as absences
-   (no CORS, no `on_shutdown`, no `app.url_for`, no wildcard routes)
-   rather than implying FastAPI parity. OpenAPI/body validation exist —
-   don't document them as absent either.
+   (no `app.url_for`, no APIRouter grouping, no
+   TLS/HTTP2 yet) rather than implying FastAPI parity. CORS, security
+   schemes, problem details, header/cookie injection, DI teardown,
+   lifespan/on_shutdown, built-in middleware, static_files,
+   background tasks, templates, auth helpers and
+   OpenAPI/body validation exist — don't document them as absent either.
    Signatures in `docs/api.md` are exact, defaults included; if you change
    a signature, update the reference in the same PR.
 6. **Keep the footprint tiny.** No new runtime dependencies without a

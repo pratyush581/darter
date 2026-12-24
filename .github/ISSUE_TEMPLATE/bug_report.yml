@@ -1,0 +1,56 @@
+name: Bug report
+description: Something behaves wrongly. Security issues go to SECURITY.md, never here.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. A minimal reproduction gets fixed fastest.
+        **Security vulnerability?** Stop — report privately per
+        [SECURITY.md](https://github.com/pratyush581/darter/blob/main/SECURITY.md).
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Smallest app + request (or test) that triggers it.
+      placeholder: |
+        import darter
+        app = darter.App()
+        # ...
+      render: python
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Darter version/commit, Python version, OS.
+      placeholder: "darter 0.1.0 (commit abc1234), Python 3.12, Ubuntu 24.04"
+    validations:
+      required: true
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Engine
+      description: Rust core installed (app.has_rust_core()), pure-Python, or both/unsure?
+      options:
+        - Both engines
+        - Rust core only
+        - Pure-Python only
+        - Unsure
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / traceback
+      description: Relevant log lines (JSON records welcome) or traceback. Redact secrets.
+      render: text

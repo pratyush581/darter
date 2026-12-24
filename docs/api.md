@@ -4,23 +4,43 @@ Hand-written reference for darter 0.1.0 (Python ≥ 3.10). Signatures below are
 exact, including defaults. Anything not listed here does not exist — in
 particular OpenAPI 3.1 + Swagger/ReDoc and request-body model validation
 (dataclass/TypedDict/pydantic/msgspec params, 422 on failure) ARE built in;
-there is **no CORS (or any built-in middleware), no `on_shutdown` hook, no
-`app.url_for`, and no wildcard/catch-all routes**. See
+CORS (`app.add_cors`), security schemes, RFC 7807 problem details,
+header/cookie injection, DI nesting/teardown and websocket `ws.gate`
+approval pauses, the `darter run` CLI, lifespan +
+`on_startup`/`on_shutdown`, background tasks, `app.static_files`
+(`{name:path}` catch-all routes), request-id/gzip/rate-limit
+middleware, templates, cookie set/delete and api-key/bearer auth
+helpers ARE built in (Phase 4); there is **no `app.url_for`** (it is
+`app.router.url_for`) and no APIRouter-style grouping. Phase-4
+signatures are summarised in
+[Battle-ready](tutorial/battle-ready.md),
+[Depends & validation](tutorial/depends-validation.md) and
+[CLI, lifespan & modern apps](tutorial/modern-apps.md); deployment
+wiring is in [ECS Fargate](ecs.md). New here? Start
+with the tutorial pages — each opens with a "How do I…?" table — and use
+this page for exact signatures. See
 [Absences](#absences) for the full list, and [Status](status.md) for what is
 shipped vs partial per engine.
 
 ## Imports
 
-Top-level exports (`darter.__all__`, 24 names, plus `__version__ = "0.1.0"`):
+Top-level exports (`darter.__all__`, plus `__version__ = "0.1.0"`;
+websocket gate errors `GateTimeout`/`GateClosed` are among them):
 
 ```python
 import darter
 from darter import (
-    App, DI, Depends, Request, Response, SSEEvent, sse_response, send_file,
-    parse_size, validate_type, load_config, apply_env_overrides, validate,
+    App, DI, Depends, Header, Cookie, Query, Request, Response, SSEEvent,
+    sse_response, send_file, parse_size, validate_type, load_config,
+    apply_env_overrides, validate, BackgroundTask, BackgroundTasks,
+    CORSConfig, SecurityScheme, api_key, bearer, oauth2,
+    api_key_dependency, bearer_dependency,
+    RequestIdMiddleware, GZipMiddleware, RateLimitMiddleware,
+    GateTimeout, GateClosed,
     ConfigError, ProviderError, HTTPError, BadRequest, Unauthorized,
     Forbidden, NotFound, MethodNotAllowed, PayloadTooLarge,
-    UnsupportedMediaType, ServiceUnavailable,
+    UnsupportedMediaType, ServiceUnavailable, TooManyRequests,
+    GatewayTimeout, Conflict, ValidationError,
 )
 ```
 
@@ -36,31 +56,57 @@ Everything else must be imported from its submodule:
 | `darter.files` | `MultipartParser`, `UploadGuard`, `guess_type` |
 | `darter.di` | `Providers`, `param_is_injected` |
 | `darter.config` | `Node` |
-| `darter.websocket` | `WebSocket`, `Rooms`, `websocket_accept_key`, `Message`, opcode/close-code constants |
+| `darter.websocket` | `WebSocket`, `Rooms`, `websocket_accept_key`, `Message`, `GateTimeout`, `GateClosed`, opcode/close-code constants |
 | `darter.errors` | `HTTPException`, `RequestTimeout`, `error_response`, `default_error_handler`, `ErrorHandlerRegistry` |
 | `darter.app` | `WsFacade` (the object websocket handlers actually receive) |
 | `darter.sse` | `SSEValue` |
 
 Runtime dependencies: none on Python ≥ 3.11; `tomli` on 3.10; YAML config
-needs the `yaml` extra (PyYAML): `pip install 'darter[yaml]'`.
+needs the `yaml` extra (PyYAML): `uv add 'darter[yaml]'`.
 
 ## App
 
 ```python
 class App:
-    def __init__(self, config: str | dict | None = None,
-                 config_schema: Any = None, *,
+    def __init__(self, config: str | os.PathLike[str] | dict | None = None,
+                 config_schema: Any = None, *, env: str | None = None,
                  max_body: int = DEFAULT_MAX_BODY,   # 1 * 1024 * 1024
-                 log_level: str | None = None,
+                 log_level: str | None = None, log_format: str | None = None,
                  access_log: bool | float | str | None = None,
                  log_sink: Callable[[dict[str, Any]], None] | None = None,
-                 debug: bool = False) -> None
+                 debug: bool = False, handler_loops: int = 1,
+                 title: str = "Darter", version: str = "0.1.0",
+                 description: str | None = None, docs: bool = True,
+                 openapi_path: str = "/openapi.json",
+                 docs_path: str = "/docs", redoc_path: str | None = "/redoc",
+                 max_connections: int = 100000, shed_at: float = 0.95,
+                 queue_timeout: float = 2.0, cors: Any = None,
+                 problem_details: bool = True,
+                 request_timeout: float | None = None,
+                 shutdown_timeout: float = 10.0, shutdown_delay: float = 0.0,
+                 lifespan: Callable[..., Any] | None = None,
+                 templates: Any = None, proxy_headers: bool | int = False,
+                 health_routes: bool = True, idle_timeout: float = 65.0,
+                 security: Any = None, prefix: str = "",
+                 root_path: str | None = None) -> None
     def run(self, host: str = "127.0.0.1", port: int = 8000,
             workers: int = 1) -> None
     async def serve(self, host: str = "127.0.0.1", port: int = 8000, *,
                     reuse_port: bool = False) -> Any   # asyncio.Server
     def has_rust_core(self) -> bool
     def on_start(self, handler: Callable[..., Any]) -> Callable[..., Any]
+    def on_startup(self, handler) -> handler   # alias of on_start
+    def on_shutdown(self, handler) -> handler
+    def static_files(self, path: str, directory, *, index="index.html",
+                     cache_control="public, max-age=3600",
+                     follow_symlinks=False) -> Route
+    def add_middleware(self, middleware) -> middleware  # outermost-first
+    def add_request_id(self, **kwargs)   # header/trust_incoming/generator
+    def add_gzip(self, minimum_size: int = 500, **kwargs)
+    def add_rate_limit(self, limit: int, window: float = 60.0, **kwargs)
+    def render(self, name: str, context=None, *, request=None,
+               status: int = 200, headers=None, background=None) -> Response
+    def background(self, task, *args, **kwargs)  # schedule immediately
     async def dispatch(self, request: Request, route: Route,
                        reader: Any = None, writer: Any = None) -> Response | None
     def translate_error(self, exc: BaseException) -> Response
@@ -79,7 +125,10 @@ class App:
 | `run(host, port, workers=1)` | Blocking. Rust engine if `darter._core` is importable, else the pure-Python engine. `workers` is not keyword-only; `workers < 1` → `ValueError`; `workers > 1` forks SO_REUSEPORT worker processes (see [Runtime](#runtime)). |
 | `serve(host, port, *, reuse_port=False)` | **Always the Python engine**, even with the Rust wheel installed. Runs `on_start` hooks, starts the scheduler, returns the `asyncio.Server`; the caller owns shutdown (`server.close()`, `await server.wait_closed()`). Tests use `await app.serve("127.0.0.1", 0)`. |
 | `has_rust_core()` | Whether the `darter._core` wheel is importable. |
-| `on_start(handler)` | Decorator; handler is sync or async, zero-arg, runs at serve/run start. There is **no `on_shutdown`/lifespan hook**. |
+| `on_start` / `on_startup` / `on_shutdown` | Decorators; handlers sync or async, zero-arg. Order per worker: lifespan enter → startup hooks → serve → drain → shutdown hooks → lifespan exit → app-scope DI teardown. See [Modern apps](tutorial/modern-apps.md#lifespan-startup-shutdown). |
+| `lifespan=` / `templates=` / `proxy_headers=` / `shutdown_delay=` / `idle_timeout=` / `health_routes=` | Phase-4C kwargs — lifespan context manager (yielded dict → `app.state`), template dir/engine, trusted `X-Forwarded-*` hops, ALB deregistration delay, keep-alive idle seconds, auto `/healthz`+`/readyz`. See [Modern apps](tutorial/modern-apps.md) and [ECS](ecs.md). |
+| `add_cors(...)` / `add_security_scheme(...)` / `add_readiness_check(name, fn)` | Phase-4 battle-ready surface — see [Battle-ready](tutorial/battle-ready.md). |
+| `Header(...)` / `Cookie(...)` | Parameter injection markers (top-level) — see [Depends & validation](tutorial/depends-validation.md). |
 | `dispatch(request, route, reader=None, writer=None)` | Mostly an internal/test seam: static route → prebuilt `Response`; websocket → `None` after the handler finishes; else the HTTP `Response`. |
 | `translate_error(exc)` / `translate_error_async(exc)` | Map an exception through `@app.error` handlers / the default mapping. The sync form cannot run async custom handlers (default mapping is used). Both re-raise `exc` itself when no handler matches and it is not an `HTTPError`. |
 
@@ -126,8 +175,10 @@ def sse(self, path: str, **opts: Any) -> Callable[..., Any]
   `@app.route("/sync", methods=("PURGE",))`. A bare string `methods="GET"`
   would iterate characters — don't.
 - Path must start with `/` (else `ValueError`). Segments are literals or a
-  whole-segment `{name}` capture (`[a-zA-Z_][a-zA-Z0-9_]*`). **No**
-  `{id:int}` converters, wildcards/catch-all, optional segments, or regex.
+  whole-segment `{name}` capture (`[a-zA-Z_][a-zA-Z0-9_]*`), or a final
+  `{name:path}` catch-all (matches the rest of the path, possibly empty;
+  literal and param routes beat it). **No** other converters
+  (`{id:int}`), optional segments, or regex.
   A param does not match an empty segment. A literal route beats a param
   route; the trie backtracks (`/a/b/c` + `/a/{x}/d` both resolve correctly).
 - Route `**opts` — the only accepted keys (unknown opt → `TypeError`):
@@ -172,9 +223,13 @@ Python default → else `BadRequest` (400, `"missing parameter: x"`).
 - **Request injection**: a parameter annotated `Request` (or `"Request"`,
   or a subclass) under any name, or an unannotated parameter literally
   named `request`.
-- **No header/cookie/body/form parameter injection** and **no body-model
-  (pydantic-style) validation**: read them off `request` and validate
-  yourself.
+- **Header/cookie injection**: `x_token: str = darter.Header()`,
+  `session: str | None = darter.Cookie(default=None)` — name mapping,
+  `alias=`, annotation conversion (see
+  [Depends & validation](tutorial/depends-validation.md)).
+- **Body-model validation**: a dataclass/TypedDict/pydantic/msgspec
+  parameter is validated from the JSON body, `422` on failure. No form
+  parameter injection.
 
 ```python
 @app.get("/users/{user_id}/items")
@@ -282,7 +337,21 @@ def middleware(self, handler: Callable[..., Any]) -> Callable[..., Any]
 - Runs only for dispatched HTTP routes: **not** websockets, static routes,
   or 404/405/auto-OPTIONS. Exceptions inside middleware go through the same
   error mapping as handler exceptions.
-- **No built-in middleware ships** — no CORS, auth, or gzip. Write your own:
+- CORS is built in (`app.add_cors(...)`, preflight included — see
+  [Battle-ready](tutorial/battle-ready.md#cors)), as are
+  `app.add_request_id(header="x-request-id", trust_incoming=True,
+  generator=None)`, `app.add_gzip(minimum_size=500, compresslevel=6,
+  content_types=None)` and `app.add_rate_limit(limit, window=60.0,
+  burst=None, key=None, trust_forwarded_for=False, max_keys=10000,
+  exclude_paths=("/healthz", "/readyz"))` — see
+  [Modern apps](tutorial/modern-apps.md#built-in-middleware-request-id-gzip-rate-limit).
+  `app.add_middleware(mw)` registers outer middleware (wraps whole
+  dispatch incl. error mapping, outermost-first); `@app.middleware`
+  is the inner form. Auth enforcement helpers:
+  `darter.api_key_dependency(verify=None, *, keys=None,
+  name="X-API-Key", in_="header")` and
+  `darter.bearer_dependency(verify=None, *, tokens=None)`, used as
+  `Depends(...)` factories (401 problem details). Custom middleware:
 
 ```python
 @app.middleware
@@ -322,7 +391,7 @@ Attributes:
 | `route_id: int \| None` | Matched route's id. |
 | `route_kwargs: dict[str, Any]` | Present but unused by the framework. |
 | `state: dict[str, Any]` | Free-form per-request dict. |
-| `client_addr: tuple[str, int] \| None` | Peer address; `None` on the Rust engine. |
+| `client_addr: tuple[str, int] \| None` | Peer address (both engines). `request.client_ip`/`scheme`/`host`/`url` honour trusted `X-Forwarded-*` when `App(proxy_headers=...)` is set. |
 | `app` | The `App`, set at dispatch. |
 | `start_time: float` | `time.monotonic()` at request creation. |
 
@@ -353,7 +422,8 @@ are settable):
 class Response:   # darter.http, exported top-level
     def __init__(self, body: bytes | str = b"", status: int = 200,
                  headers: dict[str, str] | None = None,
-                 content_type: str | None = None) -> None
+                 content_type: str | None = None,
+                 background: Any = None) -> None  # BackgroundTask(s)
     @classmethod
     def json(cls, data: Any, status: int = 200,
              headers: dict[str, str] | None = None) -> Response
@@ -374,9 +444,14 @@ class Response:   # darter.http, exported top-level
     def empty(cls, status: int = 204,
               headers: dict[str, str] | None = None) -> Response
     def set_cookie(self, name: str, value: str, *, path: str = "/",
-                   max_age: int | None = None, http_only: bool = True,
+                   max_age: int | None = None, expires: Any = None,
+                   domain: str | None = None, http_only: bool = True,
                    secure: bool = False,
-                   same_site: str | None = None) -> None
+                   same_site: str | None = None) -> Response  # chainable
+    def delete_cookie(self, name: str, *, path: str = "/",
+                      domain: str | None = None, http_only: bool = True,
+                      secure: bool = False,
+                      same_site: str | None = None) -> Response
     def header(self, name: str) -> str | None   # first match, case-insensitive
     # attributes: status: int, headers: list[tuple[str, str]],
     #             body: bytes | None, stream (instance attr, see below)
@@ -384,12 +459,16 @@ class Response:   # darter.http, exported top-level
 
 - `Response(body)` defaults: `str` → `text/plain; charset=utf-8`; non-empty
   `bytes` → `application/octet-stream`; empty → no content-type.
-  `Response.html` → `text/html; charset=utf-8`. There is no
-  `delete_cookie`.
+  `Response.html` → `text/html; charset=utf-8`. All constructors
+  accept `background=` (`BackgroundTask`/`BackgroundTasks`, run after
+  the response; see [Modern apps](tutorial/modern-apps.md#background-tasks-after-the-response)).
 - **Trap:** the instance attribute `resp.stream` shadows the classmethod —
   `resp.stream(...)` fails; only `Response.stream(...)` on the class works.
   On a streaming response `resp.stream` is the async iterator itself.
-- `set_cookie` percent-quotes the value; no `expires`/`domain` options.
+- `set_cookie` percent-quotes the value and validates the name;
+  `expires` is a datetime or RFC 7231 string; `same_site="none"`
+  requires `secure=True`. `delete_cookie` expires the cookie now
+  (path/domain must match the original).
 
 ```python
 @app.post("/echo")
@@ -451,9 +530,11 @@ def override(self, type_: type, factory: Callable[..., Any],
   class `__name__` as a fallback) or an explicit marker default
   (`db: Database = DI(Database)`, `db = DI(Database, lazy=True)`).
   `Annotated[Database, DI(...)]` is **not** supported.
-- `factory` is called with **zero arguments**; sync or async. There is **no
-  dependency graph** (a factory needing another service constructs/fetches
-  it itself) and **no teardown/cleanup hooks**.
+- Provider `factory` is called with **zero arguments**; sync or async.
+  Nesting and teardown live in `Depends(factory)`: factory parameters
+  may declare their own `Depends(...)`, and (async) generator factories
+  `yield` the value with teardown after it (see
+  [Depends & validation](tutorial/depends-validation.md)).
 - Scopes: `"app"` — one instance per app (cached; re-`provide`/`override`
   evicts); `"request"` — one per request (shared across params of one
   handler call); `"transient"` — new on every resolution. Unknown scope →
@@ -527,7 +608,7 @@ class Node:                                                     # darter.config 
 ```
 
 - Formats by extension: `.json`, `.toml` (stdlib `tomllib` ≥ 3.11, `tomli`
-  on 3.10), `.yaml`/`.yml` (**requires PyYAML**: `pip install 'darter[yaml]'`,
+  on 3.10), `.yaml`/`.yml` (**requires PyYAML**: `uv add 'darter[yaml]'`,
   else `ConfigError`). Other extension → `ConfigError`.
 - Env overrides: `DARTER_DB__URL=x` → `raw["db"]["url"]`; `__` nests, keys
   are lower-cased, intermediate dicts are created, the original dict is not
@@ -551,6 +632,14 @@ class Node:                                                     # darter.config 
   env-sourced values usually pass).
 - Config keys the framework itself reads: `log_level`, `access_log`,
   `debug`.
+- **Env-wise files (Phase 4, final API):**
+  `App(env="prod", config="config/{env}.toml")` — `{env}` is replaced by
+  the selected environment; explicit `env=` wins over the `DARTER_ENV`
+  variable; `{env}` with neither set, or a missing file for the selected
+  env, fails startup with `ConfigError` (no silent dev fallback).
+  `DARTER_*` overrides then **deep-merge** over the file: nested tables
+  merge key by key, scalars/lists replace, siblings survive. Guide:
+  [Config](tutorial/config.md#environment-wise-config-files).
 
 ```python
 from dataclasses import dataclass, field
@@ -619,10 +708,17 @@ class UploadGuard:                                      # darter.files
   into `MultipartParser` itself (below). A streaming route's connection is
   closed after the response (no keep-alive reuse); an unread body is the
   handler's problem.
-- There is **no** `request.multipart()`, `request.files`, or
-  `request.save_files()` — manual parser wiring is the only upload API.
-  Guard only parts with `filename is not None` if you also accept plain
-  form fields, or text fields will 415.
+- Buffered handlers read parsed parts with `request.parts()` (list of
+  `Part(name, filename, content_type, data)`, `filename=None` for plain
+  fields) or `async for name, filename, content_type, data in
+  request.multipart()`. Both operate on the buffered body; neither makes
+  a large upload streaming. There is no `request.files` dict or
+  `request.save_files()`. Guard only parts with `filename is not None`
+  if you also accept plain form fields, or text fields will 415.
+- Type checks trust the client's claimed content type/filename — no
+  content sniffing. No built-in upload-progress callback: count bytes in
+  a streaming handler and publish on a separate channel (see
+  [Uploads tutorial](tutorial/uploads-downloads.md#upload-progress)).
 
 ```python
 from darter.files import MultipartParser, UploadGuard
@@ -645,7 +741,7 @@ async def upload(request):
     parser.finish()
     return {"stored": files}
 # Buffered variant: drop stream_body=True and the guard; the framework
-# enforces max_size/types and the handler just parses request.body.
+# enforces max_size/types and the handler reads request.parts().
 ```
 
 ### Downloads
@@ -708,9 +804,13 @@ class WsFacade:
     async def send(self, data: str | bytes) -> None        # text / binary frame
     async def send_json(self, value: Any) -> None          # json.dumps -> text
     async def receive(self) -> tuple[Any, ...]             # see tuples below
+    async def gate(self, name: str, timeout: float | None = None,
+                   *, data: Any = None) -> Any            # see gate below
     def pause(self) -> None                                # sync
     def unpause(self) -> None                              # sync
     continue_flow = unpause                                # alias
+    async def gate(self, name: str, data: Any = None, *,
+                   timeout: float) -> Any   # Phase 4, both engines
     async def close(self, code: int = 1000, reason: str = "") -> None
     def join(self, room: str) -> None                      # sync
     def leave(self, room: str) -> None                     # sync
@@ -733,6 +833,28 @@ class WsFacade:
   on the client) while `send*` keep flowing. `unpause()`/`continue_flow()`
   resumes; the backlog arrives in order. On the Rust engine both are
   fire-and-forget (the async impl is scheduled, not awaited by the caller).
+  Pause is flow control; it does not suspend handler code.
+- `gate(name, timeout=None, *, data=None)` pauses the handler exactly
+  there until the client answers. Server sends text JSON
+  `{"type": "gate", "name": name, "id": <per-connection seq>}` (plus
+  `"data"` when given, `"timeout"` seconds when given); client replies
+  `{"type": "gate_response", "name": name, "id": id, "value": v}` and
+  `v` is returned (`"action"` alias when `value` absent; neither ->
+  `None`; a reply without `id` matches the oldest pending gate of that
+  name — echoing `id` is recommended so same-name reuse is unambiguous
+  and late replies are harmless). Timeout -> `darter.GateTimeout`
+  (`TimeoutError` subclass, `.name`/`.timeout`); disconnect/close while
+  gated (or gate after close) -> `darter.GateClosed` (`ConnectionError`
+  subclass, `.close_code`/`.close_reason`); cancelling the handler
+  deregisters the waiter. Unknown/late `gate_response` frames are
+  dropped and never reach `receive()` (the two `type` values are
+  reserved); ordinary messages arriving while gated are buffered in
+  order for `receive()` (bounded 1024, then reading pauses), a
+  concurrent `receive()` task and room broadcasts keep working, and
+  while `pause()`d the reply is not read until `unpause()` (timeout
+  still fires). Same wire protocol on both engines (Python layer in
+  `WsFacade`). `name` must be non-empty, `timeout` positive or `None`
+  (`ValueError` otherwise).
 - Rooms: `ws.join`/`ws.leave` are sync; membership is auto-removed when the
   handler exits. `await app.broadcast(room, msg, skip_slow=False)` sends to
   all members **including the sender** (no `exclude` on `App.broadcast`).
@@ -1175,20 +1297,22 @@ app.logger.info("example_ready", hint="try /ws/demo")
 
 Deliberate or not-yet-built — do not code against these:
 
-- OpenAPI has no DTO layer, Scalar UI, or security schemes (schema +
-  Swagger/ReDoc only).
+- OpenAPI has no DTO layer or Scalar UI (schema + Swagger/ReDoc +
+  security schemes only).
 - Body validation covers model params only; untyped handlers still do
   `await request.json()` + their own checks.
-- No CORS, auth, session-cookie, or gzip middleware — no built-in
-  middleware at all.
-- No `on_shutdown`/lifespan hook (only `@app.on_start`).
+- No user/session system: security schemes document auth and
+  `api_key_dependency`/`bearer_dependency` enforce a credential, but
+  password hashing, JWT verification, OAuth flows and session storage
+  are application code (plug in via the `verify` callable).
 - No `app.url_for` (use `app.router.url_for`), no `APIRouter`-style route
   grouping/includes.
-- No wildcard/catch-all routes, `{id:int}` converters, optional segments,
-  or regex routes.
-- No header/cookie/body/form parameter injection; no multi-value query
-  params.
-- No `Response.delete_cookie`, no `expires`/`domain` cookie options.
+- No `{id:int}` converters (only final-segment `{name:path}` catch-all),
+  optional segments, or regex routes.
+- No form parameter injection; no multi-value query params.
+- Rate limiting is per-worker in-memory (no shared-store/global limit);
+  background tasks are in-process, not a durable queue; templates render
+  synchronously (no async rendering or template reload).
 - No websocket subprotocol selection, reject-before-accept, or `ping()` on
-  the handler facade (`WsFacade`); no DI dependency graph or teardown; no
-  config value coercion; no durable/cross-worker session backend.
+  the handler facade (`WsFacade`); no config value coercion; no
+  durable/cross-worker session backend; no TLS/HTTP2 (proxy in front).

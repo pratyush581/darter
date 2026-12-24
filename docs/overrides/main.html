@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+
+{# Social/OG meta: Material emits none without the social plugin's imaging
+   deps, so emit cards from site_description + per-page front matter. #}
+{% block extrahead %}
+  {{ super() }}
+  {% set og_title = page.meta.title if page and page.meta and page.meta.title else config.site_name %}
+  {% set og_desc = page.meta.description if page and page.meta and page.meta.description else config.site_description %}
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="{{ config.site_name }}">
+  <meta property="og:title" content="{{ og_title }}">
+  <meta property="og:description" content="{{ og_desc }}">
+  {% if page and page.canonical_url %}
+  <meta property="og:url" content="{{ page.canonical_url }}">
+  {% endif %}
+  <meta property="og:image" content="{{ config.site_url }}assets/logo.svg">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="{{ og_title }}">
+  <meta name="twitter:description" content="{{ og_desc }}">
+{% endblock %}

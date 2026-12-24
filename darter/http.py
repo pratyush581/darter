@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import socket
 import time
 import urllib.parse
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
@@ -18,6 +19,7 @@ from typing import Any, overload
 
 from ._json import dumps as _json_dumps
 from ._json import loads as _json_loads
+from .background import BackgroundTasks, as_background_tasks
 
 __all__ = ["HTTPServer", "Headers", "Request", "Response"]
 
@@ -154,14 +156,22 @@ class Request:
         Rust already parsed: path/query/params come over as-is, headers /
         cookies / body materialize lazily on first access."""
         self = cls.__new__(cls)
-        self.method = py_request.method
-        self.version = "HTTP/1.1"
+        meta = getattr(py_request, "meta", None)
+        if meta is not None:
+            route_id, method, path, raw_query = meta()
+        else:
+            route_id = py_request.route_id
+            method, path, raw_query = (
+                py_request.method, py_request.path, py_request.raw_query)
+        self.method = method
+        self.version = getattr(py_request, "version", "HTTP/1.1")
         self._headers = None
         self._raw_headers = None
-        self.client_addr = None
+        client_addr = getattr(py_request, "client_addr", None)
+        self.client_addr = tuple(client_addr) if client_addr else None
         self._path_params = None  # lazy: dict(py_request.params) on access
         self.route_kwargs = {}
-        self.route_id = py_request.route_id
+        self.route_id = route_id
         self.state = {}
         self.start_time = time.monotonic()
         self._body_reader = None
@@ -171,8 +181,8 @@ class Request:
         self._query = None  # lazy via _raw_headers_source.query
         self._cookies = None
         self.app = None
-        self.path = py_request.path
-        self.raw_query = py_request.raw_query
+        self.path = path
+        self.raw_query = raw_query
         self._raw_headers_source = py_request
         self._multipart_source = py_request
         return self
@@ -197,7 +207,11 @@ class Request:
     def path_params(self) -> dict[str, Any]:
         if self._path_params is None:
             source = self._raw_headers_source
-            self._path_params = dict(source.params) if source is not None else {}
+            # Bridge params is already a fresh dict; don't copy it
+            # again (older cores returned a list of pairs).
+            params = source.params if source is not None else {}
+            self._path_params = params if isinstance(params, dict) \
+                else dict(params)
         return self._path_params
 
     @path_params.setter
@@ -209,7 +223,8 @@ class Request:
         if self._query is None:
             source = self._raw_headers_source
             if source is not None:
-                self._query = dict(source.query)
+                query = source.query  # fresh dict from the bridge
+                self._query = query if isinstance(query, dict) else dict(query)
             else:
                 self._query = {
                     k: v for k, v in urllib.parse.parse_qsl(
@@ -244,9 +259,64 @@ class Request:
         self._body = value
         self._body_source = None
 
+    def _proxy_hops(self) -> int:
+        return int(getattr(self.app, "_proxy_hops", 0) or 0)
+
+    @property
+    def client_ip(self) -> str | None:
+        """Effective client IP. Socket peer by default; with
+        App(proxy_headers=...) the X-Forwarded-For entry appended by
+        the trusted proxy hop(s) — spoofed earlier entries are ignored
+        when hops matches the real proxy chain."""
+        peer = str(self.client_addr[0]) if self.client_addr else None
+        hops = self._proxy_hops()
+        if hops:
+            forwarded = self.headers.get("x-forwarded-for")
+            if forwarded:
+                entries = [entry.strip() for entry in
+                           forwarded.split(",") if entry.strip()]
+                if entries:
+                    candidate = entries[max(0, len(entries) - hops)]
+                    import ipaddress
+
+                    try:
+                        return str(ipaddress.ip_address(candidate))
+                    except ValueError:
+                        return peer
+        return peer
+
+    @property
+    def scheme(self) -> str:
+        """'https' only via trusted X-Forwarded-Proto (the server
+        itself is HTTP; terminate TLS at the ALB/proxy)."""
+        if self._proxy_hops():
+            proto = (self.headers.get("x-forwarded-proto") or "") \
+                .split(",")[0].strip().lower()
+            if proto in ("http", "https"):
+                return proto
+        return "http"
+
     @property
     def host(self) -> str | None:
+        """Effective Host: trusted X-Forwarded-Host (+Port) when
+        proxy_headers is on, else the Host header."""
+        if self._proxy_hops():
+            forwarded = (self.headers.get("x-forwarded-host") or "") \
+                .split(",")[0].strip()
+            if forwarded and all(33 <= ord(ch) <= 126 and ch not in "/@"
+                                 for ch in forwarded):
+                port = (self.headers.get("x-forwarded-port") or "") \
+                    .split(",")[0].strip()
+                if port.isdigit() and ":" not in forwarded.rsplit("]", 1)[-1]:
+                    return f"{forwarded}:{port}"
+                return forwarded
         return self.headers.get("host")
+
+    @property
+    def url(self) -> str:
+        """Absolute request URL from effective scheme/host/path."""
+        query = f"?{self.raw_query}" if self.raw_query else ""
+        return f"{self.scheme}://{self.host or ''}{self.path}{query}"
 
     @property
     def content_type(self) -> str | None:
@@ -334,12 +404,24 @@ class _BodyReader:
     """Reads a streaming request body from the connection."""
 
     def __init__(self, reader: asyncio.StreamReader, content_length: int | None,
-                 chunked: bool) -> None:
+                 chunked: bool, limit: int | None = None) -> None:
         self._reader = reader
         self._remaining = content_length if content_length is not None else 0
         self._chunked = chunked
         self._chunk_remaining = 0
         self._done = False
+        # Streaming uploads get the same cap as buffered bodies: counted
+        # as bytes arrive, PayloadTooLarge (413) past the limit.
+        self._limit = limit
+        self._seen = 0
+
+    def _count(self, chunk: bytes) -> bytes:
+        self._seen += len(chunk)
+        if self._limit is not None and self._seen > self._limit:
+            from .errors import PayloadTooLarge
+            raise PayloadTooLarge(
+                f"request body exceeds {self._limit} bytes")
+        return chunk
 
     async def read(self, size: int = 65536) -> bytes:
         if self._done or size <= 0:
@@ -354,7 +436,7 @@ class _BodyReader:
         self._remaining -= want
         if self._remaining == 0:
             self._done = True
-        return chunk
+        return self._count(chunk)
 
     async def _read_chunked(self, size: int) -> bytes:
         if self._chunk_remaining == 0:
@@ -384,7 +466,7 @@ class _BodyReader:
             terminator = await self._reader.readexactly(2)
             if terminator != b"\r\n":
                 raise ValueError("bad chunk terminator")
-        return chunk
+        return self._count(chunk)
 
 
 class Response:
@@ -392,8 +474,13 @@ class Response:
 
     def __init__(self, body: bytes | str = b"", status: int = 200,
                  headers: dict[str, str] | None = None,
-                 content_type: str | None = None) -> None:
+                 content_type: str | None = None,
+                 background: Any = None) -> None:
         self.status = status
+        # BackgroundTask(s) to run after this response (darter.background).
+        self.background: BackgroundTasks | None = as_background_tasks(
+            background)
+        self._background_scheduled = False
         self.headers: list[tuple[str, str]] = [(k, v) for k, v in (headers or {}).items()]
         self._set_cookies: list[str] = []
         self.body: bytes | None = None
@@ -416,48 +503,71 @@ class Response:
     # -- construction helpers ---------------------------------------------
     @classmethod
     def json(cls, data: Any, status: int = 200,
-             headers: dict[str, str] | None = None) -> Response:
+             headers: dict[str, str] | None = None,
+             content_type: str = "application/json",
+             background: Any = None) -> Response:
         return cls(_json_dumps(data), status=status, headers=headers,
-                   content_type="application/json")
+                   content_type=content_type, background=background)
 
     @classmethod
     def text(cls, value: str, status: int = 200,
-             headers: dict[str, str] | None = None) -> Response:
-        return cls(value, status=status, headers=headers)
+             headers: dict[str, str] | None = None,
+             background: Any = None) -> Response:
+        return cls(value, status=status, headers=headers,
+                   background=background)
 
     @classmethod
     def html(cls, value: str, status: int = 200,
-             headers: dict[str, str] | None = None) -> Response:
+             headers: dict[str, str] | None = None,
+             background: Any = None) -> Response:
         return cls(value, status=status, headers=headers,
-                   content_type="text/html; charset=utf-8")
+                   content_type="text/html; charset=utf-8",
+                   background=background)
 
     @classmethod
-    def redirect(cls, location: str, status: int = 302) -> Response:
-        return cls(b"", status=status, headers={"location": location})
+    def redirect(cls, location: str, status: int = 302,
+                 background: Any = None) -> Response:
+        return cls(b"", status=status, headers={"location": location},
+                   background=background)
 
     @classmethod
     def stream(cls, source: AsyncIterator[bytes | str] | Callable[[], AsyncIterator[bytes | str]],
                status: int = 200, headers: dict[str, str] | None = None,
-               content_type: str | None = None) -> Response:
+               content_type: str | None = None,
+               background: Any = None) -> Response:
         if callable(source):
             source = source()
-        resp = cls(b"", status=status, headers=headers, content_type=content_type)
+        resp = cls(b"", status=status, headers=headers,
+                   content_type=content_type, background=background)
         resp.body = None
         resp._stream = _encode_stream(source)
         resp.stream = resp._stream  # type: ignore[method-assign,assignment]
         return resp
 
     @classmethod
-    def empty(cls, status: int = 204, headers: dict[str, str] | None = None) -> Response:
-        return cls(b"", status=status, headers=headers)
+    def empty(cls, status: int = 204, headers: dict[str, str] | None = None,
+              background: Any = None) -> Response:
+        return cls(b"", status=status, headers=headers,
+                   background=background)
 
     # -- cookies -----------------------------------------------------------
-    def set_cookie(self, name: str, value: str, *, path: str = "/", max_age: int | None = None,
+    def set_cookie(self, name: str, value: str, *, path: str = "/",
+                   max_age: int | None = None, expires: Any = None,
+                   domain: str | None = None,
                    http_only: bool = True, secure: bool = False,
-                   same_site: str | None = None) -> None:
-        parts = [f"{name}={urllib.parse.quote(value)}", f"Path={path}"]
+                   same_site: str | None = None) -> Response:
+        """Queue a Set-Cookie header. ``expires`` is a datetime or an
+        RFC 7231 date string. Returns self for chaining."""
+        _validate_cookie_name(name)
+        parts = [f"{name}={urllib.parse.quote(str(value))}",
+                 f"Path={path}"]
+        if domain:
+            parts.append(f"Domain={domain}")
         if max_age is not None:
-            parts.append(f"Max-Age={max_age}")
+            parts.append(f"Max-Age={int(max_age)}")
+        if expires is not None:
+            parts.append(f"Expires={_cookie_expires(expires)}")
+        same_site = _validate_same_site(same_site, secure)
         if same_site:
             parts.append(f"SameSite={same_site}")
         if secure:
@@ -465,6 +575,28 @@ class Response:
         if http_only:
             parts.append("HttpOnly")
         self._set_cookies.append("; ".join(parts))
+        return self
+
+    def delete_cookie(self, name: str, *, path: str = "/",
+                      domain: str | None = None,
+                      http_only: bool = True, secure: bool = False,
+                      same_site: str | None = None) -> Response:
+        """Expire a cookie now. Path/domain must match the cookie being
+        deleted or the browser keeps the original. Returns self."""
+        _validate_cookie_name(name)
+        parts = [f"{name}=", f"Path={path}", "Max-Age=0",
+                 "Expires=Thu, 01 Jan 1970 00:00:00 GMT"]
+        if domain:
+            parts.append(f"Domain={domain}")
+        same_site = _validate_same_site(same_site, secure)
+        if same_site:
+            parts.append(f"SameSite={same_site}")
+        if secure:
+            parts.append("Secure")
+        if http_only:
+            parts.append("HttpOnly")
+        self._set_cookies.append("; ".join(parts))
+        return self
 
     def header(self, name: str) -> str | None:
         low = name.lower()
@@ -476,6 +608,38 @@ class Response:
     def __repr__(self) -> str:  # pragma: no cover
         kind = "stream" if self._stream else f"{len(self.body or b'')}b"
         return f"<Response {self.status} {kind}>"
+
+
+_COOKIE_NAME_OK = set(
+    "!#$%&'*+-.^_`|~"
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+
+
+def _validate_cookie_name(name: str) -> None:
+    if not name or any(ch not in _COOKIE_NAME_OK for ch in name):
+        raise ValueError(f"invalid cookie name: {name!r}")
+
+
+def _validate_same_site(same_site: str | None,
+                        secure: bool) -> str | None:
+    if same_site is None:
+        return None
+    normalized = same_site.strip().capitalize()
+    if normalized not in ("Lax", "Strict", "None"):
+        raise ValueError(
+            f"same_site must be 'lax', 'strict' or 'none': {same_site!r}")
+    if normalized == "None" and not secure:
+        raise ValueError("SameSite=None cookies require secure=True")
+    return normalized
+
+
+def _cookie_expires(expires: Any) -> str:
+    if isinstance(expires, str):
+        if "\r" in expires or "\n" in expires:
+            raise ValueError("invalid cookie expires value")
+        return expires
+    timestamp = expires.timestamp()  # datetime-like
+    return formatdate(timestamp, usegmt=True)
 
 
 async def _encode_stream(source: AsyncIterator[bytes | str]) -> AsyncIterator[bytes]:
@@ -495,15 +659,56 @@ class HTTPServer:
         self.idle_timeout = idle_timeout
         self.header_timeout = header_timeout
         self._writers: set[asyncio.StreamWriter] = set()
+        self._busy_writers: set[asyncio.StreamWriter] = set()
+        self._inflight = 0
+        self._idle = asyncio.Event()
+        self._idle.set()
+        self._shutting_down = False
 
     async def start(self, host: str = "127.0.0.1", port: int = 8000,
                     *, reuse_port: bool = False) -> asyncio.AbstractServer:
         # reuse_port (SO_REUSEPORT, Unix) lets N worker processes share
-        # the port; reuse_address alone does not.
+        # the port; reuse_address alone does not. backlog: asyncio's
+        # default is 100, which drops SYNs (client retransmit = ~1s
+        # tail) under a connection burst; 4096 matches the Rust
+        # engine's listen backlog (kernel caps at net.core.somaxconn).
         return await asyncio.start_server(
             self._handle_connection, host, port, limit=MAX_LINE,
             reuse_address=True, reuse_port=reuse_port or None,
+            backlog=4096,
         )
+
+    def _inflight_enter(self, writer: asyncio.StreamWriter) -> None:
+        self._inflight += 1
+        self._busy_writers.add(writer)
+        self._idle.clear()
+
+    def _inflight_exit(self, writer: asyncio.StreamWriter) -> None:
+        self._inflight -= 1
+        self._busy_writers.discard(writer)
+        if self._inflight <= 0:
+            self._inflight = 0
+            self._idle.set()
+
+    def begin_shutdown(self) -> None:
+        """Stop serving new requests on existing connections; close
+        idle keep-alive connections now, busy ones after their
+        response (drain() waits for those)."""
+        self._shutting_down = True
+        for writer in list(self._writers):
+            if writer not in self._busy_writers:
+                with contextlib.suppress(Exception):
+                    writer.close()
+
+    async def drain(self, timeout: float) -> bool:
+        """Wait for in-flight dispatch/send to finish. True if drained."""
+        if self._inflight == 0:
+            return True
+        try:
+            await asyncio.wait_for(self._idle.wait(), timeout)
+            return True
+        except asyncio.TimeoutError:
+            return False
 
     def close_connections(self) -> None:
         """Force-close every live connection (shutdown / test teardown).
@@ -517,11 +722,23 @@ class HTTPServer:
 
     async def _handle_connection(self, reader: asyncio.StreamReader,
                                  writer: asyncio.StreamWriter) -> None:
+        # TCP_NODELAY: responses are small and latency-sensitive;
+        # Nagle + the peer's delayed ACK otherwise adds up to ~40ms
+        # to head/body split writes. The Rust engine sets this on
+        # every accepted socket; websockets share this writer.
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         app = self.app
         if not app.shedder.admit():
             try:
-                writer.write(b"HTTP/1.1 503 Service Unavailable\r\n"
-                             b"Connection: close\r\nContent-Length: 0\r\n\r\n")
+                body = _error_body(app, 503, "Service Unavailable")
+                writer.write(
+                    b"HTTP/1.1 503 Service Unavailable\r\nretry-after: 1\r\n"
+                    b"connection: close\r\n"
+                    + f"content-length: {len(body)}\r\n".encode()
+                    + _error_content_type(app) + b"\r\n\r\n" + body)
                 await writer.drain()
             finally:
                 writer.close()
@@ -531,11 +748,23 @@ class HTTPServer:
             keep_alive = True
             first = True
             while keep_alive:
+                if self._shutting_down and not first:
+                    break
+                if self._shutting_down and first:
+                    # Accepted just before shutdown began: do not start
+                    # new work on it.
+                    break
                 timeout = self.header_timeout if first else self.idle_timeout
                 first = False
                 try:
-                    request = await asyncio.wait_for(
-                        self._read_head(reader, writer), timeout=timeout)
+                    # asyncio.timeout (3.11+) arms a timer on this task;
+                    # wait_for wraps the read in a new Task per request.
+                    if hasattr(asyncio, "timeout"):
+                        async with asyncio.timeout(timeout):
+                            request = await self._read_head(reader, writer)
+                    else:  # Python 3.10
+                        request = await asyncio.wait_for(
+                            self._read_head(reader, writer), timeout=timeout)
                 except (asyncio.TimeoutError, asyncio.IncompleteReadError,
                         ConnectionError, asyncio.LimitOverrunError):
                     break
@@ -553,10 +782,11 @@ class HTTPServer:
                     elif allowed:
                         from .errors import MethodNotAllowed
                         response = await self._error_response(
-                            MethodNotAllowed(headers={"allow": ", ".join(allowed)}))
+                            MethodNotAllowed(headers={"allow": ", ".join(allowed)}),
+                            request)
                     else:
                         from .errors import NotFound
-                        response = await self._error_response(NotFound())
+                        response = await self._error_response(NotFound(), request)
                     # The request body has not been consumed. Closing avoids
                     # treating its bytes as the next keep-alive request line.
                     response.headers.append(("connection", "close"))
@@ -568,18 +798,21 @@ class HTTPServer:
                 if streaming_body:
                     keep_alive = False  # unread streamed bodies cannot be reused safely
                 body_error = None
+                effective_cap = getattr(app, "effective_max_body", None)
+                body_cap = (effective_cap(route) if effective_cap is not None
+                            else getattr(app, "max_body", DEFAULT_MAX_BODY))
                 if streaming_body:
                     try:
                         length, chunked = self._body_framing(request)
-                        request._body_reader = _BodyReader(reader, length, chunked)
+                        if length is not None and length > body_cap:
+                            body_error = "too_large"
+                        else:
+                            request._body_reader = _BodyReader(
+                                reader, length, chunked, limit=body_cap)
                     except ValueError:
                         body_error = "bad_body"
                 else:
                     try:
-                        body_cap = getattr(app, "max_body", DEFAULT_MAX_BODY)
-                        route_cap = getattr(route, "max_size", None)
-                        if route_cap is not None:
-                            body_cap = max(body_cap, route_cap)
                         request.body = await self._read_body(reader, request, body_cap)
                     except asyncio.IncompleteReadError:
                         break
@@ -590,14 +823,16 @@ class HTTPServer:
                 if body_error:
                     from .errors import BadRequest, PayloadTooLarge
                     exc = PayloadTooLarge() if body_error == "too_large" else BadRequest()
-                    response = await self._error_response(exc)
+                    response = await self._error_response(exc, request)
                     response.headers.append(("connection", "close"))
                     await self._send(writer, request, response)
                     return
 
+                self._inflight_enter(writer)
                 try:
                     response = await app.dispatch(request, route, reader, writer)
                 except (ConnectionError, asyncio.IncompleteReadError):
+                    self._inflight_exit(writer)
                     return  # client went away mid-request / mid-websocket
                 except Exception as exc:  # noqa: BLE001 - last-resort guard
                     # _dispatch_http maps handler errors itself; reaching
@@ -609,13 +844,18 @@ class HTTPServer:
                                      error=f"{type(exc).__name__}: {exc}")
                     if getattr(route, "websocket", False):
                         return
-                    response = Response.json(
-                        {"error": "Internal Server Error"}, status=500)
+                    problem_500 = getattr(app, "_problem_500", None)
+                    response = (problem_500(request) if problem_500 is not None
+                                else Response.json(
+                                    {"error": "Internal Server Error"},
+                                    status=500))
                     response.headers.append(("connection", "close"))
                     with contextlib.suppress(ConnectionError, RuntimeError):
                         await self._send(writer, request, response)
+                    self._inflight_exit(writer)
                     return
                 if response is None:  # connection was upgraded (websocket)
+                    self._inflight_exit(writer)
                     return
                 if response._stream is not None:
                     keep_alive = False  # streamed until close for simplicity
@@ -624,7 +864,16 @@ class HTTPServer:
                 try:
                     await self._send(writer, request, response)
                 except (ConnectionError, RuntimeError):
+                    self._inflight_exit(writer)
                     return
+                # After the response is on the wire (stream exhausted
+                # for streamed bodies): run its background tasks.
+                schedule = getattr(app, "_schedule_background", None)
+                if schedule is not None:
+                    schedule(response)
+                self._inflight_exit(writer)
+                if self._shutting_down:
+                    break
                 if keep_alive and response._stream is None:
                     continue
                 break
@@ -634,11 +883,12 @@ class HTTPServer:
             with contextlib.suppress(Exception):
                 writer.close()
 
-    async def _error_response(self, exc: BaseException) -> Response:
+    async def _error_response(self, exc: BaseException,
+                              request: Request | None = None) -> Response:
         """Map an error through the app, awaiting async custom handlers."""
         translate_async = getattr(self.app, "translate_error_async", None)
         if translate_async is not None:
-            result: Response = await translate_async(exc)
+            result: Response = await translate_async(exc, request)
             return result
         result = self.app.translate_error(exc)
         return result
@@ -734,11 +984,12 @@ class HTTPServer:
     # -- writing -----------------------------------------------------------
     async def _quick_error(self, writer: asyncio.StreamWriter, status: int,
                            message: str) -> None:
-        body = _json_dumps({"error": message})
+        body = _error_body(self.app, status, message)
+        content_type = _error_content_type(self.app).decode()
         writer.write(
             f"HTTP/1.1 {status} {REASONS.get(status, '')}\r\n"
             f"Content-Length: {len(body)}\r\n"
-            "Connection: close\r\nContent-Type: application/json\r\n\r\n".encode()
+            f"Connection: close\r\n{content_type}\r\n\r\n".encode()
             + body)
         await writer.drain()
 
@@ -777,13 +1028,13 @@ class HTTPServer:
                 out.append(b"connection: keep-alive\r\n")
         out.append(b"\r\n")
 
-        writer.write(b"".join(out))
-
         if no_body:
-            await writer.drain()
+            writer.write(b"".join(out))
+            await self._drain_if_needed(writer)
             return
 
         if response._stream is not None:
+            writer.write(b"".join(out))
             try:
                 async for chunk in response._stream:
                     if not chunk:
@@ -801,12 +1052,38 @@ class HTTPServer:
 
         body = response.body or b""
         if body and response.status not in (204, 304):
-            writer.write(body)
-        await writer.drain()
+            # Head + body in one write: one syscall, no Nagle window
+            # between them (the Rust engine vectored-writes the same).
+            out.append(body)
+        writer.write(b"".join(out))
+        await self._drain_if_needed(writer)
+
+    @staticmethod
+    async def _drain_if_needed(writer: asyncio.StreamWriter) -> None:
+        """Drain only when the transport buffer is actually backed up.
+        drain() on an unpaused transport is a no-op coroutine, but it
+        still costs a coroutine + await per response; above the
+        high-water mark it is real backpressure and must wait."""
+        transport = getattr(writer, "transport", None)
+        if transport is None or transport.get_write_buffer_size() > 65536:
+            await writer.drain()
 
 
 class _BodyTooLarge(Exception):
     pass
+
+
+def _error_body(app: Any, status: int, message: str) -> bytes:
+    if getattr(app, "problem_details", True):
+        from .errors import problem_body
+        return _json_dumps(problem_body(status, detail=message))
+    return _json_dumps({"error": message})
+
+
+def _error_content_type(app: Any) -> bytes:
+    if getattr(app, "problem_details", True):
+        return b"content-type: application/problem+json"
+    return b"content-type: application/json"
 
 
 _DATE_CACHE: tuple[int, str] = (0, "")

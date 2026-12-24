@@ -87,10 +87,26 @@ doesn't. Opt in with `App(access_log=True)`, sample with
 
 ## What's deliberately not here (yet)
 
-CORS/auth middleware, TLS,
-HTTP/2, io_uring, durable session backends, wildcard routes, multi-value
-query params. Some are roadmap, some are "use a reverse proxy". The full
-accounting with evidence: [Status](status.md).
+TLS/HTTP2 termination, io_uring, durable session backends, wildcard
+routes, multi-value query params, a built-in auth/session middleware
+(CORS and security *schemes* are built in; auth *enforcement* is your
+`Depends`/middleware code). Some are roadmap, some are "use a reverse
+proxy". The full accounting with evidence: [Status](status.md).
+
+## Which feature for which job?
+
+| Job | Feature | Page |
+|---|---|---|
+| Request/response API | Routes + type-hint params, body models | [Routes](tutorial/routes.md) |
+| Shared pools, per-request sessions, current user | `app.provide` scopes / `Depends` teardown + nesting | [DI](tutorial/dependency-injection.md), [Depends](tutorial/depends-validation.md) |
+| Two-way live connection, rooms | Websockets | [Websockets](tutorial/websockets.md) |
+| Slow consumer / producer | `ws.pause()` / `ws.unpause()` flow control | [Websockets](tutorial/websockets.md#flow-control-pause-and-unpause) |
+| "Approve before I proceed?" mid-task | `await ws.gate(name, timeout=...)` (Phase 4) | [Websockets](tutorial/websockets.md#pause-for-user-approval-wsgate) |
+| One-way token/progress stream, auto-resume | SSE + `Last-Event-ID` | [SSE](tutorial/sse.md) |
+| Survive client drops | Session log + replay (`?after=N` / `Last-Event-ID`) | [Websockets](tutorial/websockets.md#resume-after-a-drop-the-session-log) |
+| Files up / down with limits | Declarative uploads, streaming parser, `send_file` + Range | [Uploads & downloads](tutorial/uploads-downloads.md) |
+| Work after the response / on a timer / flaky upstream | `app.spawn` / `@app.schedule` / `retry` / `CircuitBreaker` / `Upstream` | [Background jobs](tutorial/background-jobs.md) |
+| Prod surface: CORS, auth docs, health, prefix, env config | Battle-ready + config | [Battle-ready](tutorial/battle-ready.md), [Config](tutorial/config.md) |
 
 ## Advanced: tuning checklist
 

@@ -13,11 +13,22 @@
 
 ## Install / run
 
-- `pip install -e '.[yaml,dev]'` from a checkout; Rust wheel optional:
-  `maturin build -m crates/darter-py/Cargo.toml`. `app.has_rust_core()`
-  tells you which engine `app.run()` will use; `await app.serve(...)` is
-  always the Python engine. Tests: `python -m pytest -q`.
-- No runtime deps on Python >=3.11 (`tomli` on 3.10; YAML needs `darter[yaml]`).
+- Install uv-first: `uv add darter` (extras `uv add 'darter[yaml]'`, pin
+  `uv add 'darter>=0.1,<0.2'` ~=0.1.0), run `uv run app.py`. Poetry:
+  `poetry add darter`, `poetry run python app.py`. pip:
+  `pip install darter`, `python app.py`. pyproject: PEP621
+  dependencies=["darter>=0.1,<0.2"] / Poetry
+  darter={version="^0.1.0",extras=["yaml"]}. PyPI pending: checkout
+  `uv sync --extra dev --extra yaml`. Docker: ghcr.io/astral-sh/uv image,
+  uv sync --frozen --no-dev, cache mount /root/.cache/uv, slim runtime.
+  Rust wheel manylinux/glibc: Alpine/musl -> pure-Python fallback;
+  `app.has_rust_core()` tells which engine `app.run()` uses;
+  `await app.serve(...)` is always Python. Tests: `uv run pytest -q`.
+  CLI: `darter run app:app --host 0.0.0.0 --port 8000 --workers 2`
+  (module[:attr], --factory, --env, --app-dir, dev-only --reload polling
+  *.py; $HOST/$PORT defaults; python -m darter equivalent).
+- Runtime deps: msgspec (stdlib JSON fallback), tomli on 3.10 only;
+  YAML needs `darter[yaml]`, Jinja2 templates need `darter[templates]`.
 
 ## Core idiom
 
@@ -34,26 +45,49 @@ app.run("127.0.0.1", 8000)            # blocking; workers=N for SO_REUSEPORT pro
 
 ## API surface (exact signatures in /api/)
 
-- App: `App(config=None, config_schema=None, *, max_body=1048576,
-  log_level=None, access_log=None, log_sink=None, debug=False)`;
+- App: `App(config=None, config_schema=None, *, env=None, max_body=1048576,
+  log_level=None, log_format=None, access_log=None, log_sink=None,
+  debug=False, handler_loops=1, title="Darter", version="0.1.0",
+  description=None, docs=True, openapi_path="/openapi.json",
+  docs_path="/docs", redoc_path="/redoc", max_connections=100000,
+  shed_at=0.95, queue_timeout=2.0, cors=None, problem_details=True,
+  request_timeout=None, shutdown_timeout=10.0, shutdown_delay=0.0,
+  lifespan=None, templates=None, proxy_headers=False, health_routes=True,
+  idle_timeout=65.0, security=None, prefix="", root_path=None)`;
   `run(host="127.0.0.1", port=8000, workers=1)`;
   `async serve(host, port, *, reuse_port=False)` (Python engine, returns
-  asyncio.Server); `has_rust_core()`; `@app.on_start` (no on_shutdown).
+  asyncio.Server); `has_rust_core()`; lifespan asynccontextmanager
+  (yield dict -> app.state) + `@app.on_startup`/`@app.on_start`/
+  `@app.on_shutdown`; order per worker: lifespan enter -> startup ->
+  serve -> drain (shutdown_delay then shutdown_timeout) -> shutdown
+  hooks -> lifespan exit -> app DI teardown.
 - Routing: `@app.get/post/put/patch/delete/head/options(path, **opts)`,
   `@app.route(path, methods=("GET",), **opts)` (custom methods OK, e.g.
   `methods=("PURGE",)`), `@app.websocket(path)`, `@app.sse(path, retry=None,
   keepalive=None)`. Path segments are literals or whole-segment `{name}`;
   opts: `stream_body=False`, `max_size=None` (e.g. "10MB"), `types=None`,
-  `name=None`. Reverse: `app.router.url_for(name, **params)` (no app.url_for).
+  `name=None`, `tags/summary/status_code` (OpenAPI metadata; wire status
+  from return, e.g. `return 201, {...}`). Final segment may be
+  `{name:path}` catch-all (literal/param beat it); no {id:int} converters.
+  Reverse: `app.router.url_for(name, **params)` (no app.url_for).
+  `app.static_files("/static", dir, index="index.html",
+  cache_control="public, max-age=3600", follow_symlinks=False)`: nested
+  files, ETag/304/Range/HEAD, traversal+symlink-escape 404; normal route
+  (middleware applies), not static fast path, no sendfile.
 - Handler params: path capture -> Request injection -> DI marker ->
   provider-by-type -> query -> default -> 400. `int/float/bool/str`
-  annotation conversion for path+query. No header/cookie injection;
-  dataclass/TypedDict/pydantic/msgspec body params are validated (422).
-  Sync or async handlers. OpenAPI 3.1 + Swagger at /docs (docs=False off).
+  annotation conversion for path+query. Header()/Cookie() injection
+  (alias=, defaults, conversion). dataclass/TypedDict/pydantic/msgspec
+  body params are validated (422). Sync or async handlers. OpenAPI 3.1 +
+  Swagger at /docs (docs=False off), security schemes + per-route
+  security= via app.add_security_scheme(name, darter.api_key()/bearer()/
+  oauth2()); no verify= documents only, verify= enforces (401, identity
+  in request.state['auth']).
 - Returns: dict/list=JSON 200, str=text, bytes=octet-stream, None=204,
   `(status, payload)` tuple, async generator=SSE stream, Response as-is.
 - Request: `method, path, version, raw_query, path_params, route_id, state,
-  client_addr (None on Rust), app, start_time`; lazy `headers (Headers),
+  client_addr (both engines), app, start_time`; `client_ip/scheme/host/url`
+  honour X-Forwarded-* only when App(proxy_headers=True|hops); lazy `headers (Headers),
   query dict[str,str] (last wins), cookies dict, body bytes (sync property),
   host, content_type`; `header(name, default=None)`, `last_event_id()`,
   `async body_stream()`, `async text(encoding="utf-8")`, `async json()`,
@@ -61,30 +95,72 @@ app.run("127.0.0.1", 8000)            # blocking; workers=N for SO_REUSEPORT pro
 - Response: `Response(body=b"", status=200, headers=None, content_type=None)`;
   `.json/.text/.html(data, status=200, headers=None)`,
   `.redirect(location, status=302)`, `.stream(source, status=200, ...)`,
-  `.empty(status=204)`, `set_cookie(name, value, *, path="/", max_age=None,
-  http_only=True, secure=False, same_site=None)`, `header(name)`.
+  `.empty(status=204)`, all constructors accept `background=`;
+  `set_cookie(name, value, *, path="/", max_age=None, expires=None,
+  domain=None, http_only=True, secure=False, same_site=None)` chainable
+  (same_site="none" needs secure=True), `delete_cookie(name, *, path="/",
+  domain=None, ...)` expires now, `header(name)`.
 - Headers (darter.http): case-insensitive multi-value; `add/get/get_all`,
   `in`, `items()` (lower-cased keys), `len` = total values.
 - DI: `app.provide(Type, factory, scope="app"|"request"|"transient")`
   (zero-arg factory, sync or async); inject `db: Database` or
   `db = darter.DI(Database, lazy=False)` (lazy=True -> awaitable proxy,
   `db = await db`); tests: `app.override(Type, factory)`,
-  `app.providers.reset_overrides()`. No dependency graph, no teardown.
-- Middleware: `@app.middleware`, `async def mw(request, next_call)`;
-  first registered outermost; HTTP dispatched routes only (not ws/static/
-  404/405). No built-in middleware (no CORS/auth/gzip).
+  `app.providers.reset_overrides()`. Provider factories zero-arg;
+  Depends(factory) nests (factory params may Depends) + (async)
+  generator yield-teardown after response, reverse order, cached per
+  request per factory.
+- Middleware: `@app.middleware` (inner) / `app.add_middleware(mw)` (outer,
+  wraps dispatch+error mapping), `async def mw(request, next_call)`;
+  first registered outermost; HTTP dispatched routes only (not ws/static
+  fast-path/404/405). Built-ins: `app.add_cors(allow_origins=[...], ...)`
+  + preflight; `app.add_request_id(header="x-request-id",
+  trust_incoming=True, generator=None)` (echo/generate, log-context bind,
+  request.state["request_id"]); `app.add_gzip(minimum_size=500,
+  compresslevel=6, content_types=None)` (allowlist types, SSE/range/204
+  excluded, Vary); `app.add_rate_limit(limit, window=60, burst=None,
+  key=None|header|callable, max_keys=10000,
+  exclude_paths=("/healthz","/readyz"))` token bucket PER WORKER (limit
+  multiplies with workers/hosts), 429 problem + Retry-After/X-RateLimit-*.
+- Background: `background: BackgroundTasks` param +
+  `background.add_task(fn, *args)`; `Response(..., background=
+  BackgroundTask(fn,...))`; `app.background(fn, *args)` immediate.
+  Sequential after response/stream, sync in thread, failures logged/
+  isolated, dropped if handler raises, in-process per worker, NOT durable.
+- Templates: `App(templates="templates/"|engine|callable)` +
+  `return app.render("index.html", ctx, request=request)`; Jinja2 via
+  darter[templates] extra (autoescape), sync render, no reload.
+- Auth helpers: `Depends(darter.api_key_dependency(keys={...}|verify=fn,
+  name="X-API-Key", in_="header"|"query"|"cookie"))`,
+  `Depends(darter.bearer_dependency(verify=fn|tokens={...}))` -> identity
+  or 401 problem (+WWW-Authenticate Bearer). Schemes document, helpers
+  enforce; no user/session/JWT system built in.
 - Errors: `@app.error(ExcType)`, handler `(exc) -> response` (no request);
   raise `darter.HTTPError(msg, status=...)` / BadRequest 400, Unauthorized
   401, Forbidden 403, NotFound 404, MethodNotAllowed 405, PayloadTooLarge
-  413, UnsupportedMediaType 415, ServiceUnavailable 503; body
-  `{"error": message}`. Unhandled -> 500 (debug=True re-raises).
+  413, UnsupportedMediaType 415, ServiceUnavailable 503; default body
+  RFC7807 problem details (application/problem+json type/title/status/
+  detail/instance); App(problem_details=False) -> legacy {"error": msg}.
+  Unhandled -> generic 500 problem (debug=True re-raises).
 - Config: `App(config="settings.toml"|dict, config_schema=DataclassTree)`;
+  env-wise (Phase 4, final API) `App(env="prod", config="config/{env}.toml")`
+  / DARTER_ENV selects when env= omitted (env= wins); {env} with neither
+  set or missing file -> ConfigError at startup;
   `app.config.db.url` (Node) or typed dataclass; env `DARTER_DB__URL=x`
-  overrides (scalars pre-parsed); extra keys ignored, no coercion.
+  overrides DEEP-MERGE over the file (nested keys merge, scalars replace,
+  siblings survive; scalars pre-parsed); extra keys ignored, no coercion.
+  Secrets via DARTER_* only, never in committed files.
   `load_config/apply_env_overrides/validate/ConfigError` top-level.
-- Files: buffered route `max_size/types` enforced by framework (413/415);
-  `stream_body=True` -> NOT enforced, wire `MultipartParser`+`UploadGuard`
-  (darter.files) yourself over `request.body_stream()`. No request.files.
+- Files: buffered route `max_size/types` enforced by framework (413/415
+  pre-handler; 400 missing boundary), read files via `request.parts()`
+  (Part name/filename/content_type/data, filename=None = plain field) or
+  `async for ... in request.multipart()`; app cap App(max_body=1MiB
+  default), route max_size raises it. Types trust claimed
+  content-type/extension (no sniffing). `stream_body=True` (big files) ->
+  declarative limits NOT enforced, wire `MultipartParser`+`UploadGuard`
+  (darter.files) yourself over `request.body_stream()`, write chunks to
+  disk; guard raises 413/415 mid-stream. No request.files/save_files, no
+  progress callback (count guard.total, publish via status/SSE/ws).
   Download: `return await darter.send_file(request, path, filename=None,
   media_type=None, download=False, chunk_size=262144)` — Range/206.
   `parse_size("10MB")==10485760`, `validate_type(ct, filename, rules)`.
@@ -93,9 +169,29 @@ app.run("127.0.0.1", 8000)            # blocking; workers=N for SO_REUSEPORT pro
   pre-accepted: `await ws.accept()` is a no-op, no subprotocol/reject/ping.
   WsFacade: `send/send_json`, `receive()` -> ("text",str)|("binary",bytes)|
   ("pong",bytes)|("close",code,reason) 3-TUPLE, sync `pause()/unpause()`
-  (flow control, sends continue), `close(code=1000, reason="")`, sync
+  (flow control: stops reads, sends continue, backlog in order),
+  `await ws.gate(name, data=None, timeout=seconds)` (Phase 4, both
+  engines, approval pause: handler suspends at that line, client gets
+  {"type":"gate","name":n,"id":seq,"data":data,"timeout":s}, replies
+  {"type":"gate_response","name":n,"id":seq,"value":v} (action alias for
+  value; echo name+id) -> returns v, resumes exactly there;
+  gate_response consumed by framework, other msgs queue, other tasks'
+  sends flow; timeout -> darter.GateTimeout, disconnect ->
+  darter.GateClosed; one gate at a time; validate the answer),
+  `close(code=1000, reason="")`, sync
   `join/leave/leave_all_rooms(room)`; `await app.broadcast(room, msg,
   skip_slow=False)` includes sender, no exclude.
+  `value = await ws.gate(name, timeout=None, *, data=None)` pauses the
+  handler there: server sends {"type":"gate","name":name,"id":seq
+  [,"data":data][,"timeout":secs]}, client replies {"type":
+  "gate_response","name":name,"id":seq,"value":v} -> returns v
+  ("action" alias, neither -> None, no-id reply matches oldest same-name
+  gate). Timeout raises darter.GateTimeout (TimeoutError); disconnect/
+  close while gated raises darter.GateClosed (ConnectionError, close
+  code/reason); late/unknown gate_response dropped, never delivered to
+  receive(); normal msgs while gated buffered in order for receive();
+  while pause()d reply unread until unpause() but timeout fires. Both
+  engines, same wire format.
 - Sessions: `app.sessions` (darter.sessions.SessionStore, in-memory
   per-worker): `append(sid, type_, data)`, `events(sid, after_seq=0)`,
   `last_seq(sid)`, `trim_before(sid, seq)`. Resume = reconnect ?after=N /
@@ -117,8 +213,32 @@ app.run("127.0.0.1", 8000)            # blocking; workers=N for SO_REUSEPORT pro
   content_type=None)`, `@app.static(path)` (sync fn run once). Prebuilt
   bytes; bypasses handler/middleware/DI/access log; Rust serves w/o Python.
 - Logging: `app.logger.info(event, **fields)` JSON lines to stdout
-  (log_sink replaces). Access log OFF by default; opt in
-  `App(access_log=True|0.1)`, config key, or DARTER_ACCESS_LOG.
+  (log_sink replaces; log_format="pretty"/DARTER_LOG_FORMAT). Request
+  context auto-bound (request_id/method/path); bind_context(**fields) /
+  with logger.context(**fields): carried through handler/DI/spawn,
+  isolated per request. Per-module levels DARTER_LOG_LEVEL=
+  info,darter=debug,my.mod=warning or logger.set_level(lvl, module=).
+  darter.logs.get_logger(name)/stdlib_handler() stdlib bridge. Access
+  log OFF by default; opt in App(access_log=True|0.1), config, env.
+- Battle-ready (Phase 4): add_cors; security schemes + security=;
+  problem details default; health_route /healthz (static, liveness) vs
+  /readyz + app.add_readiness_check(name, sync/async fn) 503 on fail/
+  drain; graceful shutdown drain on SIGTERM/SIGINT; request_timeout
+  app-wide + per-route timeout= -> 504 problem; body limits max_body +
+  per-route max_size/types; App(prefix="/api")/root_path="/api" alias
+  (set one) mounts ALL routes+docs+openapi+health+ws+SSE under prefix,
+  outside prefix 404, X-Forwarded-Prefix IGNORED (config not request
+  data; proxy must forward full path, not strip); env config above.
+  Protect route = security scheme (docs) + api_key/bearer_dependency or
+  Depends factory raising Unauthorized (enforcement). Tutorials:
+  docs/tutorial/battle-ready.md, docs/tutorial/modern-apps.md (CLI/
+  lifespan/background/static_files/middleware/templates/cookies/auth),
+  docs/ecs.md (Fargate: shutdown_delay=5+timeout=15 in stopTimeout 30,
+  ALB /readyz vs container /healthz, deregistration_delay ~15,
+  workers~=vCPU, ALB idle 60 < idle_timeout 65, proxy_headers trust,
+  DARTER_ENV/secrets, stdout JSON CloudWatch, arm64 wheel unverified
+  until first release). Examples: examples/chat|crud_sqlite|
+  upload_service (README+smoke_test.py each).
 
 ## Anti-patterns / traps
 
@@ -126,21 +246,32 @@ app.run("127.0.0.1", 8000)            # blocking; workers=N for SO_REUSEPORT pro
 - `kind, data = await ws.receive()` -> ValueError on close (3-tuple).
 - `from darter import retry` -> ImportError; it is darter.runtime.retry.
   Same: CircuitBreaker/Upstream/run_blocking/SessionStore/Logger/Headers.
-- Expecting FastAPI parity: OpenAPI/Swagger + body-model validation exist;
-  NO CORS, on_shutdown,
-  app.url_for, APIRouter, wildcard routes, {id:int} converters, multi-value
-  query, header/cookie/body param injection, delete_cookie.
-- Logging: app.logger JSON lines (queue-backed), log_format='pretty',
-  DARTER_LOG_LEVEL (per-module ok)/DARTER_LOG_FORMAT env; bind fields with
-  logger.bind_context(user_id=..) or `with logger.context(..):` — carried
-  through handler/DI/spawn + auto request_id. darter.logs.get_logger for
-  stdlib. Docker: examples/Dockerfile + compose, docs/docker.md.
+- Expecting FastAPI parity: OpenAPI/Swagger, body-model validation, CORS,
+  security schemes, problem details, Header()/Cookie() injection, DI
+  nesting/teardown, lifespan/on_shutdown, CLI, background tasks,
+  static_files/{name:path}, request-id/gzip/rate-limit, templates,
+  cookie set/delete, auth helpers exist; NO app.url_for, APIRouter,
+  {id:int} converters, multi-value query, TLS/HTTP2, durable queue/
+  sessions, shared-store rate limit. Never allow_origins=["*"] with
+  allow_credentials=True.
+- Docker: examples/Dockerfile + compose, docs/docker.md. Trust files:
+  SECURITY.md (private reports), CONTRIBUTING.md, CODE_OF_CONDUCT.md,
+  CHANGELOG.md (Keep a Changelog; Unreleased = Phase 4).
 - `await request.json()` on invalid JSON -> 500 unless you catch
   json.JSONDecodeError. `request.body` is a sync property, not awaitable.
 - `resp.stream(...)` fails (instance attr shadows classmethod);
   use `Response.stream(...)`.
 - Assuming sessions/rooms/DI/scheduler span workers or survive deploys:
   per-process memory only. Scheduled job runs once per worker.
-- Quoting scale: Python-handler path ~7.8k req/s, static fast path ~48k
-  req/s (4-core VM, 50 conns, same-box client, access log off,
-  2026-12-23); 1M req/s / 500K conns unproven. See benchmarks/README.md.
+- Quoting scale (Phase 4, 2026-12-23, 4-core VM, Python 3.12, 50
+  keep-alive conns, 10s x3 repeats, workers=1, 0 errors, same-box client,
+  access log off): hello darter 23.5-25.0k rps p99 15.7-16.1ms vs
+  Litestar 14.7-15.7k p99 5.9-7.9 (Litestar p99 wins hello/param);
+  param 22.8-23.8k vs 11.4-12.5k; echo 22.4-23.0k p99 12.3-13.2 vs
+  9.2-9.6k p99 17.2-25.9; FastAPI hello 8.0-8.7k, echo 5.8-6.9k,
+  param not measured. Resources at ~5k rps: darter CPU 24.9% (50us/req,
+  5.00 %-pts/1k) vs Litestar 43.1%/FastAPI 62.6%; idle RSS 26.2 vs
+  50.3/49.4 MiB; startup 0.17 vs 0.66/0.58s; 7.4 KB/idle conn (2000);
+  wheel 0.59MB. Soak 90s mixed: 696,760 req 0 errors, RSS 28.6->29.1MiB,
+  fds 12->12 PASS. Scripts: benchmarks/run.py|resources.py|soak.py.
+  1M req/s / 500K conns unproven. See docs/benchmarks.md.

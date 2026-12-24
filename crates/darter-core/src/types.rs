@@ -1,6 +1,7 @@
 //! Request / Response types shared by the server and the bindings.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 
 pub type HeaderList = Vec<(String, String)>;
 
@@ -19,6 +20,8 @@ pub struct Request {
     pub params: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub version: (u8, u8),
+    /// Peer address of the connection (None for hand-built requests).
+    pub client_addr: Option<SocketAddr>,
 }
 
 impl Request {

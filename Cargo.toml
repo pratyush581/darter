@@ -6,6 +6,10 @@ members = ["crates/darter-core", "crates/darter-py"]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+homepage = "https://pratyush581.github.io/darter/"
+repository = "https://github.com/pratyush581/darter"
+documentation = "https://pratyush581.github.io/darter/"
+readme = "README.md"
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
