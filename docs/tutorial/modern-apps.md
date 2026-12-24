@@ -200,6 +200,7 @@ router-generated 404/405. Custom middleware and error mapping are in
 
 ```python
 app = darter.App(templates="templates/")   # Jinja2, darter[templates]
+# or later: app.set_templates("templates/")  # same engines accepted
 
 
 @app.get("/")
@@ -240,7 +241,7 @@ requires `secure=True`, and it returns the response for chaining
 `delete_cookie(name, *, path="/", domain=None, ...)` expires the
 cookie now; path/domain must match the cookie being deleted or the
 browser keeps the original. Reading cookies: typed injection with
-`darter.Cookie()` ([Depends & validation](depends-validation.md#header-cookie-injection))
+`darter.Cookie()` ([Depends & validation](depends-validation.md#header-cookie-query-injection))
 or `request.cookies`.
 
 ## Auth helpers (enforcement, not just docs)

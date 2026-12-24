@@ -29,7 +29,7 @@ Install uv-first: `uv add darter` / `uv add 'darter[yaml]'` / pin
 `poetry add darter` + `poetry run python app.py`; pip
 `pip install darter` + `python app.py`. pyproject PEP621
 dependencies=["darter>=0.1,<0.2"] (extras "darter[yaml]>=0.1,<0.2");
-Poetry darter={version="^0.1.0",extras=["yaml"]}. PyPI pending: checkout
+Poetry darter={version="^0.1.0",extras=["yaml"]}. Published on PyPI. From a checkout:
 `uv sync --extra dev --extra yaml`; optional Rust wheel from source:
 `maturin build -m crates/darter-py/Cargo.toml`. Docker: build
 ghcr.io/astral-sh/uv:python3.12-bookworm-slim, cache mount
@@ -44,7 +44,7 @@ types: `mypy darter`; Rust: `cargo test --workspace --all-targets`,
 
 ## Imports
 
-Top-level (`darter.__all__`, 24 names; `__version__ = "0.1.0"`):
+Top-level (`darter.__all__`, 120 names; `__version__ = "0.1.1"`):
 App, DI, Depends, Request, Response, SSEEvent, sse_response, send_file,
 parse_size, validate_type, load_config, apply_env_overrides, validate,
 ConfigError, ProviderError, HTTPError, BadRequest, Unauthorized,
@@ -228,8 +228,8 @@ def middleware(self, handler) -> handler   # @app.middleware, bare only
 ```
 First registered outermost; return coerced; may short-circuit. Only
 dispatched HTTP routes: not websockets, static, 404/405/auto-OPTIONS.
-CORS built in (Phase 4): app.add_cors(allow_origins=[...],
-allow_methods, allow_headers, allow_credentials, max_age,
+CORS built in (Phase 4): app.add_cors(origins=[...],
+methods, headers, credentials, max_age,
 expose_headers) + preflight; never "*" with credentials. No built-in
 auth/gzip/session middleware.
 
@@ -798,11 +798,11 @@ app.providers.reset_overrides().
 Tutorial: docs/tutorial/battle-ready.md. Env-config API is final
 (App(env=)/DARTER_ENV/{env} placeholder/deep merge).
 
-- CORS: app.add_cors(allow_origins=[...], allow_methods=[...],
-  allow_headers=[...], allow_credentials=False, max_age=600,
+- CORS: app.add_cors(origins=[...], methods=[...],
+  headers=[...], credentials=False, max_age=600,
   expose_headers=[...]); preflight answered by framework; matched
   origin echoed + Vary: Origin; applies to error responses too.
-  NEVER allow_origins=["*"] with allow_credentials=True.
+  NEVER origins=["*"] with credentials=True.
 - Security schemes: app.add_security_scheme(name, darter.api_key(
   name="X-API-Key", in_="header"|"query"|"cookie", verify=None) /
   darter.bearer(verify=None, bearer_format="JWT") /

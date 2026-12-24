@@ -895,3 +895,52 @@ def test_modern_apps_cli_flags_parse() -> None:
                               "--reload"])
     assert args.factory and args.env == "prod"
     assert args.app_dir == "src" and args.reload
+
+
+def test_how_do_i_feature_map_snippets() -> None:
+    """docs/how-do-i.md + routes.md: catch-all, Query/Header injection,
+    redirect/empty/html responses, templates, form post, readiness."""
+    from darter.testing import TestClient as SyncClient
+
+    app = darter.App()
+    app.set_templates(lambda name, ctx: f"<h1>{ctx['user']}</h1>")
+
+    @app.get("/files/{file_path:path}")
+    async def serve(file_path: str):
+        return {"path": file_path}
+
+    @app.get("/q")
+    async def q(limit: int = darter.Query(10, alias="n"),
+                x_token: str = darter.Header("anon")):
+        return {"limit": limit, "token": x_token}
+
+    @app.get("/redir")
+    async def redir():
+        return darter.Response.redirect("/q", status=307)
+
+    @app.get("/empty")
+    async def empty():
+        return darter.Response.empty()
+
+    @app.get("/html")
+    async def html():
+        return app.render("index.html", {"user": "Ada"})
+
+    @app.post("/form")
+    async def form(request):
+        return await request.form()
+
+    app.add_readiness_check("db", lambda: True)
+
+    with SyncClient(app) as client:
+        assert client.get("/files/a/b.txt").json() == {"path": "a/b.txt"}
+        assert client.get("/q?n=3", headers={"x-token": "s"}).json() == \
+            {"limit": 3, "token": "s"}
+        assert client.get("/redir").status_code == 307
+        assert client.get("/empty").status_code == 204
+        assert client.get("/html").text == "<h1>Ada</h1>"
+        assert client.get("/readyz").json()["status"] == "ready"
+        resp = client.post(
+            "/form", body="a=1&b=2",
+            headers={"content-type": "application/x-www-form-urlencoded"})
+        assert resp.json() == {"a": "1", "b": "2"}

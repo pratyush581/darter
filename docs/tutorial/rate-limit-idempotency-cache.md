@@ -1,18 +1,22 @@
 # Rate limiting, idempotency, caching (kernel)
 
-Three production primitives live in `darter.kernel`, backed by sharded
-Rust stores when the wheel is installed and by a pure-Python fallback
-with identical semantics otherwise (`backend="auto"` default;
-`backend="rust"` fails loudly if the wheel is missing,
-`backend="python"` forces the fallback).
+Three production primitives live in `darter.kernel`. Rate-limit and
+idempotency stores are sharded Rust when the wheel is installed, with a
+pure-Python fallback (`backend="auto"` default; `backend="rust"` fails
+loudly if the wheel is missing, `backend="python"` forces the fallback).
+**Cache is the exception:** `cache()` defaults to the Python backend
+even when Rust is available — pass `backend="rust"` explicitly (values
+are pickled).
 
 **Per-worker honesty first:** every store here lives in one worker
 process. With `workers=N` the effective rate limit is N × the
 configured limit, an idempotency key landing on a different worker
 re-executes, and caches are per-worker. For a hard global guarantee,
-pass a shared `store=` (Redis/database) implementing the same protocol
-— `try_acquire(key, cost)`, `begin/complete/abort`, `get/put` — with
-atomic operations on that side. The middleware does not care.
+pass a shared `store=` (Redis/database) to the rate-limit and
+idempotency middleware implementing the same protocol
+(`try_acquire(key, cost)`, `begin/complete/abort`) with atomic
+operations on that side. **Cache has no `store=`** — it is always
+per-worker.
 
 ## Token-bucket rate limiting
 
@@ -40,9 +44,14 @@ Health/readiness paths bypass by default.
 Key extractors: `ip_key()`, `api_key_key()`, `tenant_key()`,
 `user_key()`, `header_key("x-…")`, `composite_key(tenant_key(),
 user_key())`, or a list tried in order (IP is always the final
-fallback). Tenant/user read `request.state` first (set by your auth),
-then a header — trust those headers only behind a gateway that
-sets/strips them. `cost=` (int or `request -> float`) charges
+fallback). `tenant_key()` reads `request.state["tenant_id"]` (set by
+tenancy middleware), then a header. **`user_key()` does not read
+darter auth state** — it looks for `request.state["user_id"]` (a
+string), then the spoofable `x-user-id` header. With `darter.auth`,
+use a custom extractor:
+`key=lambda r: f"user:{r.state['auth'].sub}"`. Trust identity
+headers only behind a gateway that sets/strips them; pass
+`header=None` to disable header trust. `cost=` (int or `request -> float`) charges
 expensive routes more. Buckets are bounded (`max_keys=10_000`): key
 churn evicts idle/full buckets first, then oldest-seen, so spoofed
 keys cannot grow memory without limit.

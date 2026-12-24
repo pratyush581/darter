@@ -165,8 +165,9 @@ a bare name: `darter>=0.1,<0.2` (equivalently `~=0.1.0`), Poetry
 `^0.1.0`. Then `uv sync` / `poetry install` / `pip install .` resolves it
 reproducibly.
 
-> **PyPI publication is pending** — the badge above says so on purpose.
-> Until it lands (or to hack on Darter itself), install from a checkout:
+> Published on [PyPI](https://pypi.org/project/darter/) — wheels for
+> Linux x86_64/aarch64, macOS arm64, Windows x86_64, plus sdist.
+> To hack on Darter itself, install from a checkout:
 > `git clone https://github.com/pratyush581/darter && cd darter`, then
 > `uv sync` (or `uv pip install -e .`, `poetry install`,
 > `pip install -e .`). Optional Rust core wheel from source:
@@ -280,6 +281,8 @@ is built for exactly that.
 | Pause for user approval mid-task? | `await ws.gate("approve", timeout=120)` — [websockets](docs/tutorial/websockets.md#pause-for-user-approval-wsgate) |
 | Background job / retry / circuit breaker? | In-process: `app.spawn` / `@app.schedule` / `darter.runtime` — [background jobs](docs/tutorial/background-jobs.md); durable: `darter.jobs` |
 | Debug with logs? | Structured JSON, `request_id` context — [logging](docs/tutorial/logging.md) |
+| Accept/return a typed class? | Model parameter (dataclass/pydantic/msgspec) + `-> UserOut` return — [validation](docs/tutorial/depends-validation.md) |
+| Anything else? | [How do I…? feature map](docs/how-do-i.md) — every feature, exact API, one table |
 | Migrate from FastAPI? | [FAQ & migration](docs/faq.md) |
 
 ## Architecture

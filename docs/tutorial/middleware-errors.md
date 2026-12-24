@@ -10,9 +10,9 @@ Error handlers turn exceptions into responses, so handlers can `raise` instead o
 
 | Question | Answer |
 |---|---|
-| Run code before/after every HTTP handler? | `@app.middleware` — code before `await next_call()` runs on the way in, after it on the way out |
+| Run code before/after every HTTP handler? | `@app.middleware` (inner: wraps handler only) or `app.add_middleware(mw)` (outer: wraps dispatch incl. error mapping) |
 | Reject a request early (auth, rate limit)? | Return/raise *without* calling `next_call()` (short-circuit), or protect per-route with `Depends` — see [protecting a route](battle-ready.md#protecting-a-route-end-to-end) |
-| Add a header to every response? | Middleware: get the response from `next_call()`, append the header, return it (example below) |
+| Add a header to every response, errors included? | **Outer** middleware via `app.add_middleware(...)` — inner middleware never sees error responses |
 | Pass data from middleware to the handler? | `request.state["user"] = ...` (a plain dict) |
 | Return a 404/401/403 with a message? | `raise darter.NotFound("...")` / `Unauthorized` / `Forbidden` |
 | Map my own exception type to a response? | `@app.error(MyError)` handler returning `(status, payload)` |
@@ -49,12 +49,35 @@ async def add_header(request, next_call):
     return response
 ```
 
-A middleware receives `(request, next_call)`. `await next_call()` runs the rest of the chain and the handler; whatever you return is coerced to a response the same way handler returns are. Not calling `next_call()` short-circuits the request — that is how an auth middleware rejects early. Sync middleware is allowed too. The first middleware registered is the outermost. Use `request.state` (a plain dict) to pass data from middleware to handler.
+A middleware receives `(request, next_call)`. `await next_call()` runs
+the rest of the chain and the handler. Not calling `next_call()`
+short-circuits the request. Use `request.state` (a plain dict) to pass
+data from middleware to handler.
+
+**Inner vs outer — pick deliberately:**
+
+- `@app.middleware` is **inner**: it wraps the handler only, after
+  body-limit/security/validation checks. It does not run for
+  validation errors, and if the handler raises, code after
+  `await next_call()` does not run — so the header example above does
+  **not** add the header to error responses. Return values are coerced
+  like handler returns; sync middleware is allowed; raising
+  `darter.Forbidden` maps to 403.
+- `app.add_middleware(mw)` is **outer**: it wraps the whole dispatch
+  including error mapping, so `await next_call()` returns a `Response`
+  even for mapped errors — use it for headers-on-everything, logging,
+  auth that must see failures. Outer middleware must return a
+  `Response` (no coercion) and should return an error `Response`
+  itself rather than raising `HTTPError` (that becomes a generic 500).
+- All outer middleware wraps all inner middleware regardless of
+  registration order; within each chain, first registered is outermost.
+  Neither runs for websockets, static fast-path routes, or router
+  404/405s.
 
 !!! tip "What this means"
     Think of middleware as layers of an onion around your handler: first registered, first to see the request, last to see the response.
 
-CORS is built in — `app.add_cors(allow_origins=[...])`, preflight included (see [Battle-ready](battle-ready.md#cors)). So are request-id, gzip and rate-limit middleware (`app.add_request_id()`, `app.add_gzip()`, `app.add_rate_limit(...)`) and auth enforcement helpers (`darter.api_key_dependency` / `bearer_dependency` as `Depends` factories; security *schemes* document auth in OpenAPI — see [Battle-ready](battle-ready.md#security-schemes)). All of it is in [CLI, lifespan & modern apps](modern-apps.md).
+CORS is built in — `app.add_cors(origins=[...])`, preflight included (see [Battle-ready](battle-ready.md#cors)). So are request-id, gzip and rate-limit middleware (`app.add_request_id()`, `app.add_gzip()`, `app.add_rate_limit(...)`) and auth enforcement helpers (`darter.api_key_dependency` / `bearer_dependency` as `Depends` factories; security *schemes* document auth in OpenAPI — see [Battle-ready](battle-ready.md#security-schemes)). All of it is in [CLI, lifespan & modern apps](modern-apps.md).
 
 Middleware runs only for dispatched HTTP routes: **not** for websockets, static routes, or the automatic `404`/`405`/`OPTIONS` responses.
 
@@ -85,8 +108,11 @@ Built-in HTTP exceptions, all importable from `darter`:
 | `MethodNotAllowed` | 405 |
 | `PayloadTooLarge` | 413 |
 | `UnsupportedMediaType` | 415 |
+| `Conflict` | 409 |
 | `ValidationError` | 422 |
+| `TooManyRequests` | 429 |
 | `ServiceUnavailable` | 503 |
+| `GatewayTimeout` | 504 |
 | `HTTPError(message, status=..., headers=...)` | Any status you pass |
 
 The default body is an [RFC 7807 problem-details](battle-ready.md#problem-details-rfc-7807) document (`application/problem+json`: `type`/`title`/`status`/`detail`/`instance`) with the exception's status and headers; `App(problem_details=False)` restores the legacy `{"error": message}` shape. An unhandled non-HTTP exception becomes a generic `500` problem (internals logged, never leaked) — or re-raised when the app runs with `debug=True`, which is what you want in development. A custom handler that itself raises also degrades to a logged `500`. Custom handlers for `NotFound`/`MethodNotAllowed` do apply to the automatic 404/405 responses, even though middleware does not run for them.

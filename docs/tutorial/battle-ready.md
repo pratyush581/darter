@@ -16,7 +16,7 @@ of setup, it's wrong.
 
 | Question | Answer |
 |---|---|
-| Let my browser frontend on another origin call the API? | `app.add_cors(allow_origins=["https://app.example.com"])` — [CORS](#cors) |
+| Let my browser frontend on another origin call the API? | `app.add_cors(origins=["https://app.example.com"])` — [CORS](#cors) |
 | Protect a route (require a token)? | Document it with a security scheme + `security=`, enforce it with a `Depends` factory that raises `Unauthorized` — [worked example](#protecting-a-route-end-to-end) |
 | Give load balancers / Kubernetes the right health checks? | Liveness → `/healthz`, readiness → `/readyz` + `add_readiness_check` — [health vs readiness](#health-vs-readiness) |
 | Deploy without dropping in-flight requests? | Built in: SIGTERM flips readiness, stops new connections, drains — [graceful shutdown](#graceful-shutdown-drain) |
@@ -37,10 +37,10 @@ purely a browser protection, not authentication.
 ```python
 app = darter.App()
 app.add_cors(
-    allow_origins=["https://app.example.com"],
-    allow_methods=["GET", "POST"],
-    allow_headers=["authorization", "content-type"],
-    allow_credentials=True,
+    origins=["https://app.example.com"],
+    methods=["GET", "POST"],
+    headers=["authorization", "content-type"],
+    credentials=True,
     max_age=600,
 )
 ```
@@ -49,15 +49,19 @@ app.add_cors(
   is answered by the framework; actual responses carry
   `Access-Control-Allow-Origin` (echoing the matched origin, with
   `Vary: Origin`) and `Access-Control-Expose-Headers` when configured.
-- `allow_origins=["*"]` is available for public APIs — but **never
-  combine `*` with `allow_credentials=True`**; browsers reject it and
-  Darter will not reflect arbitrary origins for credentialed requests.
-  List your real origins.
-- Defaults are conservative: no origins allowed until you call
-  `add_cors`, standard methods, no credentials.
-- CORS applies to dispatched HTTP routes including error responses, so
-  a browser can actually read your problem-details body instead of a
-  opaque network error.
+- `origins=["*"]` is available for public APIs — but **never combine
+  `*` with `credentials=True`**: Darter reflects the request origin, so
+  that is effectively "any origin, credentialed". List your real origins.
+- No CORS until you call `add_cors` (or pass `App(cors=...)`:
+  `cors=True` any origin, a list of origins, a kwargs dict, or a
+  `CORSConfig`). But `add_cors()` with no arguments is permissive:
+  `origins=["*"]`, `headers=["*"]`, standard methods, `max_age=600`,
+  `credentials=False`. Also supported: `expose_headers=[...]`,
+  `origin_regex=r"https://.*\.example\.com"`, a bare string origin.
+- CORS applies to dispatched HTTP routes including their error
+  responses, so a browser can read your problem-details body. Router
+  404s, static/health routes and denied preflights do not carry CORS
+  headers.
 
 ## Security schemes
 
@@ -80,14 +84,19 @@ app.add_security_scheme("oauth2", darter.oauth2(
 async def me(request):
     ...
 
-@app.get("/admin", security=["oauth2"], security_scopes=["write"])
+@app.get("/admin", security=[{"oauth2": ["write"]}])
 async def admin(request):
     ...
 ```
 
 - Schemes land in `components.securitySchemes`; routes reference them
-  by name via `security=` (one name or a list — a list means *any* of
-  them, per OpenAPI semantics). Swagger UI shows the **Authorize**
+  by name via `security=` (one name, a list, or
+  `[{"oauth2": ["write"]}]` for scopes — there is no
+  `security_scopes=` option). **List semantics differ:** OpenAPI
+  renders a list as alternatives (OR), but enforcement requires
+  **every** listed scheme (AND). Global default:
+  `App(security="bearer")`, per-route opt-out `security=[]`.
+  Swagger UI shows the **Authorize**
   button and sends the credential on try-it-out requests.
 - `darter.api_key(name=..., in_="header"|"query"|"cookie")`,
   `darter.bearer(bearer_format="JWT")`, and
@@ -176,8 +185,8 @@ Two different questions, two endpoints:
 | `GET /readyz` | "Should traffic come here?" | Any readiness check fails, or the app is draining |
 
 ```python
-app = darter.App()
-app.health_route()                      # /healthz {"status": "ok"}
+app = darter.App()   # /healthz + /readyz auto-installed at serve time
+                     # (opt out: App(health_routes=False))
 
 async def check_db() -> bool:
     return await pool.ping()            # bool, or raise to fail
@@ -185,11 +194,15 @@ async def check_db() -> bool:
 app.add_readiness_check("db", check_db)
 app.add_readiness_check("cache", lambda: cache.connected)
 # GET /readyz → 200 {"status": "ready", "checks": {"db": "ok", ...}}
-#            or 503 {"status": "not ready", "checks": {...}} (problem details)
+#            or 503 {"status": "not_ready", "checks": {"db": "not ready"}}
 ```
 
-- Checks may be sync or async, return truthy/falsy, or raise — a raise
-  is a failed check, reported by name, never a crashed endpoint.
+- Checks may be sync or async. Only returning exactly `False`,
+  raising, or exceeding `timeout=` (default 2s per check) fails;
+  returning `None`/`0`/`""` is ready. A raise is reported by name with
+  its message in the response — never put secrets in check exceptions.
+  Custom paths: `app.health_route("/health")`, `app.ready_route("/ready")`
+  (auto routes still install unless `health_routes=False`).
 - Keep checks cheap and dependency-local (ping the pool, don't run a
   query plan). They run per `/readyz` request; your load balancer sets
   the cadence.

@@ -97,6 +97,7 @@ markdown_extensions:
 
 nav:
   - Home: index.md
+  - How do I…? (feature map): how-do-i.md
   - Tutorial:
       - Routes & parameters: tutorial/routes.md
       - Dependency injection: tutorial/dependency-injection.md

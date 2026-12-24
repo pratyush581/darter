@@ -54,7 +54,7 @@ async def get_user(user_id: int, limit: int = 10, db: Database = darter.DI(Datab
     return {"user_id": user_id, "limit": limit}
 ```
 
-`app.provide(Type, factory)` registers a factory: any zero-argument callable, sync or async — a class, a `lambda`, or an `async def` that connects somewhere. The handler asks for it with the `darter.DI(Type)` marker as the parameter default.
+`app.provide(Type, factory)` registers a factory: any callable, sync or async — a class, a `lambda`, or an `async def` that connects somewhere. Factories may themselves declare parameters (nested `Depends`, `Request`, path/query values) and may be generators with teardown, at any scope — same as `Depends(factory)`. The handler asks for it with the `darter.DI(Type)` marker as the parameter default.
 
 You can also skip the marker and rely on the annotation alone: `async def get_user(db: Database)` resolves if a provider for `Database` exists. The explicit marker is clearer, and is required for lazy injection (below).
 
@@ -126,7 +126,7 @@ With `scope="app"` this runs once, on first use. Combined with `DI(Database, laz
 
 ## Advanced / internals
 
-- Resolution order per parameter: path capture → `Request` → `Depends`/`DI(...)` marker → `Header()`/`Cookie()` marker → body model → provider-by-type → query value → default. So a path parameter named like your dependency still wins.
+- Resolution order per parameter: `BackgroundTasks` → `Header()`/`Cookie()`/`Query()` marker → path capture → `Request` → `Depends`/`DI(...)` marker → body model → provider-by-type → query value → default. A marker wins even over a same-named path parameter.
 - String annotations (e.g. under `from __future__ import annotations`) are matched to providers by class `__name__` as a fallback.
 - `app.providers` is the registry object (`darter.di.Providers`): `register`, `override`, `reset_overrides`, `knows(type_)`, and `async resolve(type_, request_cache)`. You rarely need it directly, but it is there for frameworks built on Darter.
 - App-scoped instances are per worker process. With `workers>1` each worker builds its own pool — size pools accordingly.
@@ -137,4 +137,4 @@ With `scope="app"` this runs once, on first use. Combined with `DI(Database, laz
 - **Closing request-scoped resources by hand** when a `Depends` generator factory would do it reliably (teardown runs even when the handler raises).
 - **`Annotated[Database, DI(...)]`** is not supported. Use the marker as the default value, or a bare annotation.
 - **Forgetting to await a lazy dependency.** `db` is a proxy until `db = await db`; calling methods on it before awaiting will not do what you expect.
-- **Using `DI(...)` with nothing registered.** That raises `ProviderError` at request time and surfaces as a `500` — register every type you inject.
+- **Using `DI(...)` with nothing registered.** Darter constructs the type directly (`Type()`) per request — handy for plain classes, surprising for expensive ones. Register a provider to control scope and construction.

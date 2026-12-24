@@ -62,7 +62,7 @@ Strategies, tried in order, first hit wins:
 | `header` | `X-Tenant-ID` (configurable) | Only behind a proxy/ALB that overwrites it, or internal traffic — clients can send anything |
 | `subdomain` | `acme.example.com` (`base_domain="example.com"`) | Needs wildcard DNS + cert; host is client-supplied but routing/DNS constrains it |
 | `path` | `/t/acme/orders` (`path_prefix="/t/"`) | Routes must include the prefix (`/t/{tenant}/orders`); routing precedes middleware, so it cannot be stripped |
-| `jwt` | claim (`jwt_claim="tenant_id"`) | From already-verified `request.state["auth"]`, your `jwt_verifier(token) -> claims`, or — explicit `allow_unverified_jwt=True` only — the raw payload (forgeable; for gateways that verified upstream) |
+| `jwt` | claim (`jwt_claim="tenant_id"`) | From a claims **dict** in `request.state["auth"]`/`["claims"]`, your `jwt_verifier(token) -> claims dict`, or — explicit `allow_unverified_jwt=True` only — the raw payload (forgeable; for gateways that verified upstream). **Trap:** `darter.auth` stores a `User` object, not a dict, so the state path does not see it — use `jwt_verifier=` returning `(await verifier.verify(tok)).claims`, or copy `user.claims` into `request.state["claims"]` in middleware after auth (tenancy then runs after auth, not outer-first) |
 
 Unknown/missing tenants: `on_unknown` / `on_missing` each accept
 `"reject"` (default, 404 so existence is not leaked;
@@ -119,7 +119,9 @@ operation.
 `audit_reads=True` adds GET/HEAD): action `"POST /orders"`, resource =
 path, outcome success/failure/denied/error from status or exception,
 actor from `request.state["auth"|"user"|"actor"]` or your
-`actor_resolver`. It deliberately never reads request bodies. Use
+`actor_resolver`. **With `darter.auth`, pass
+`actor_resolver=lambda r: r.state["auth"].sub`** — otherwise the actor
+becomes the full `User` repr, claims and email included. It deliberately never reads request bodies. Use
 `exclude_paths`/`include_paths` to scope it.
 
 ## Feature flags
@@ -149,7 +151,9 @@ JSON object). `flags.reload()` re-reads env plus an optional `source`
 (JSON file path or callable) and swaps atomically; a bad definition
 keeps the old set and raises. `flags.kill()`/`unkill()` is the
 in-process global kill switch. `@flags.guard("beta_search")` on a
-handler answers 404 while off; `flags.require(name)` does the same
+handler answers 404 while off — **with `darter.auth`, pass
+`user_resolver=lambda r: r.state["auth"].sub`**, otherwise user
+allowlists/rollout silently evaluate with no user; `flags.require(name)` does the same
 inline. `flags.snapshot()`/`flags.metrics()` feed the admin page;
 evaluation counters are keyed by defined flags only (unknown names
 aggregate), so they cannot grow unboundedly.

@@ -18,7 +18,8 @@
   `poetry add darter`, `poetry run python app.py`. pip:
   `pip install darter`, `python app.py`. pyproject: PEP621
   dependencies=["darter>=0.1,<0.2"] / Poetry
-  darter={version="^0.1.0",extras=["yaml"]}. PyPI pending: checkout
+  darter={version="^0.1.0",extras=["yaml"]}. Published on PyPI (wheels: Linux x86_64/aarch64,
+  macOS arm64, Windows x86_64 + sdist). From a checkout:
   `uv sync --extra dev --extra yaml`. Docker: ghcr.io/astral-sh/uv image,
   uv sync --frozen --no-dev, cache mount /root/.cache/uv, slim runtime.
   Rust wheel manylinux/glibc: Alpine/musl -> pure-Python fallback;
@@ -113,7 +114,7 @@ app.run("127.0.0.1", 8000)            # blocking; workers=N for SO_REUSEPORT pro
 - Middleware: `@app.middleware` (inner) / `app.add_middleware(mw)` (outer,
   wraps dispatch+error mapping), `async def mw(request, next_call)`;
   first registered outermost; HTTP dispatched routes only (not ws/static
-  fast-path/404/405). Built-ins: `app.add_cors(allow_origins=[...], ...)`
+  fast-path/404/405). Built-ins: `app.add_cors(origins=[...], ...)`
   + preflight; `app.add_request_id(header="x-request-id",
   trust_incoming=True, generator=None)` (echo/generate, log-context bind,
   request.state["request_id"]); `app.add_gzip(minimum_size=500,
@@ -301,8 +302,8 @@ app.run("127.0.0.1", 8000)            # blocking; workers=N for SO_REUSEPORT pro
   local/S3 storage, tenancy/audit/flags/admin; NO app.url_for,
   APIRouter, {id:int} converters, multi-value query, TLS/HTTP2,
   durable/cross-worker sessions, shared-store rate limit, cross-host
-  job queue. Never allow_origins=["*"] with
-  allow_credentials=True.
+  job queue. Never origins=["*"] with
+  credentials=True.
 - Docker: examples/Dockerfile + compose, docs/docker.md. Trust files:
   SECURITY.md (private reports), CONTRIBUTING.md, CODE_OF_CONDUCT.md,
   CHANGELOG.md (Keep a Changelog; Unreleased = Phase 4).
