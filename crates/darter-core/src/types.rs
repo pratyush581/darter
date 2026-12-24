@@ -8,6 +8,9 @@ pub type HeaderList = Vec<(String, String)>;
 /// `ServerConfig::max_body`); streaming request bodies are the next step.
 #[derive(Debug, Clone)]
 pub struct Request {
+    /// Stable id of the matched route (registration order), set by the
+    /// server from the router result. `None` only for hand-built requests.
+    pub route_id: Option<usize>,
     pub method: String,
     pub path: String,
     pub raw_query: String,
@@ -81,6 +84,8 @@ where
 pub enum Body {
     Empty,
     Bytes(Vec<u8>),
+    /// Shared, never copied per request (static/cached fast-path routes).
+    Shared(std::sync::Arc<[u8]>),
     Stream(Box<dyn ChunkSource>),
 }
 

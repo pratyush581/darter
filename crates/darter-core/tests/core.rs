@@ -23,19 +23,19 @@ fn router_matches_params_and_methods() {
         Response::new(201).text("created")
     });
 
-    match router.resolve("GET", "/users/42/posts/7".into()) {
-        Resolution::Match(_, params) => {
+    match router.resolve("GET", "/users/42/posts/7") {
+        Resolution::Match(_, _, params) => {
             assert_eq!(params, vec![("user_id".into(), "42".into()), ("post_id".into(), "7".into())]);
         }
         other => panic!("expected match, got {other:?}"),
     }
-    match router.resolve("DELETE", "/users/42/posts/7".into()) {
+    match router.resolve("DELETE", "/users/42/posts/7") {
         Resolution::MethodNotAllowed(allowed) => {
             assert!(allowed.iter().any(|m| m == "GET"));
         }
         other => panic!("expected 405, got {other:?}"),
     }
-    assert!(matches!(router.resolve("GET", "/nope".into()), Resolution::NotFound));
+    assert!(matches!(router.resolve("GET", "/nope"), Resolution::NotFound));
 }
 
 #[test]
@@ -406,5 +406,127 @@ async fn response_framing_handles_empty_and_head_bodies() -> Result<()> {
     let text = String::from_utf8_lossy(&bytes);
     assert!(text.contains("content-length: 5\r\n"), "{text}");
     assert!(text.ends_with("\r\n\r\n"));
+    Ok(())
+}
+
+#[test]
+fn router_route_ids_static_and_trie_precedence() {
+    let mut router = Router::new();
+    let param_id = router.add("GET", "/users/{user_id}", |_| async move {
+        Response::new(200).text("param")
+    });
+    let literal_id = router.add("GET", "/users/me", |_| async move {
+        Response::new(200).text("me")
+    });
+    let static_id = router.add_static(
+        "GET",
+        "/healthz",
+        darter_core::StaticResponse::new(
+            200,
+            vec![("content-type".into(), "application/json".into())],
+            br#"{"status":"ok"}"#.to_vec(),
+        ),
+    );
+    let options_id = router.add("OPTIONS", "/users/me", |_| async move {
+        Response::new(200).text("custom options")
+    });
+
+    // Literal beats param, and the id is the registration order.
+    match router.resolve("GET", "/users/me") {
+        Resolution::Match(id, _, params) => {
+            assert_eq!(id, literal_id);
+            assert!(params.is_empty());
+        }
+        other => panic!("expected literal match, got {other:?}"),
+    }
+    match router.resolve("GET", "/users/42") {
+        Resolution::Match(id, _, params) => {
+            assert_eq!(id, param_id);
+            assert_eq!(params, vec![("user_id".into(), "42".into())]);
+        }
+        other => panic!("expected param match, got {other:?}"),
+    }
+    // HEAD falls back to the GET static route.
+    match router.resolve("HEAD", "/healthz") {
+        Resolution::Static(id, response, _) => {
+            assert_eq!(id, static_id);
+            assert_eq!(&*response.body, br#"{"status":"ok"}"#);
+        }
+        other => panic!("expected static, got {other:?}"),
+    }
+    // Registered OPTIONS wins over automatic OPTIONS (405+Allow).
+    match router.resolve("OPTIONS", "/users/me") {
+        Resolution::Match(id, _, _) => assert_eq!(id, options_id),
+        other => panic!("expected options handler, got {other:?}"),
+    }
+    // 405 lists methods from both literal and trie candidates.
+    match router.resolve("DELETE", "/users/me") {
+        Resolution::MethodNotAllowed(allowed) => {
+            assert!(allowed.iter().any(|m| m == "GET"), "{allowed:?}");
+            assert!(allowed.iter().any(|m| m == "OPTIONS"), "{allowed:?}");
+        }
+        other => panic!("expected 405, got {other:?}"),
+    }
+    // Trie backtracking: literal branch dead-ends, param branch matches.
+    let mut router = Router::new();
+    router.add("GET", "/a/b/c", |_| async move { Response::new(200) });
+    router.add("GET", "/a/{x}/d", |_| async move { Response::new(200) });
+    match router.resolve("GET", "/a/b/d") {
+        Resolution::Match(_, _, params) => {
+            assert_eq!(params, vec![("x".into(), "b".into())]);
+        }
+        other => panic!("expected backtracked param match, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn static_route_and_reuseport_workers() -> Result<()> {
+    // Two SO_REUSEPORT listeners on one port, each serving: the kernel
+    // distributes connections; every request must succeed either way.
+    let make_router = || {
+        let mut router = Router::new();
+        router.add_static(
+            "GET",
+            "/healthz",
+            darter_core::StaticResponse::new(
+                200,
+                vec![("content-type".into(), "application/json".into())],
+                br#"{"status":"ok"}"#.to_vec(),
+            ),
+        );
+        router.add("GET", "/hello/{name}", |req| async move {
+            assert!(req.route_id.is_some());
+            Response::new(200).text("hi")
+        });
+        Arc::new(router)
+    };
+    let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = probe.local_addr()?.port();
+    drop(probe);
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    for _ in 0..2 {
+        let listener = darter_core::server::reuseport_listener(addr)?;
+        tokio::spawn(serve(
+            listener,
+            make_router(),
+            ServerConfig {
+                idle_timeout: std::time::Duration::from_secs(5),
+                ..Default::default()
+            },
+        ));
+    }
+    for _ in 0..10 {
+        let mut sock = tokio::net::TcpStream::connect(addr).await?;
+        sock.write_all(
+            b"GET /healthz HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut buf = Vec::new();
+        sock.read_to_end(&mut buf).await?;
+        let text = String::from_utf8_lossy(&buf);
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
+        assert!(text.ends_with(r#"{"status":"ok"}"#), "{text}");
+        assert!(text.contains("date: "), "{text}");
+    }
     Ok(())
 }

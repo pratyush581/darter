@@ -21,8 +21,6 @@ from .errors import (
     BadRequest,
     ErrorHandlerRegistry,
     HTTPError,
-    MethodNotAllowed,
-    NotFound,
     PayloadTooLarge,
     UnsupportedMediaType,
 )
@@ -216,6 +214,58 @@ class App:
     def options(self, path: str, **opts: Any) -> Callable[..., Any]:
         return self.route(path, ("OPTIONS",), **opts)
 
+    def static_route(self, path: str, value: Any, *, method: str = "GET",
+                     status: int = 200,
+                     headers: dict[str, str] | None = None,
+                     content_type: str | None = None) -> Route:
+        """Register a prebuilt response served without calling a handler.
+
+        On the Rust engine the request never crosses into Python (no
+        handler, middleware, DI or access log — that is the point); on
+        the Python engine it is served from the same prebuilt bytes.
+        `value` is coerced like a handler return: dict/list -> JSON,
+        str -> text, bytes -> octet-stream. Ideal for health checks,
+        version/info endpoints and truly static payloads:
+
+            app.static_route("/healthz", {"status": "ok"})
+        """
+        response = self._coerce_response(value)
+        if status != 200:
+            response.status = status
+        if content_type is not None:
+            response.headers = [(k, v) for k, v in response.headers
+                                if k.lower() != "content-type"]
+            response.headers.append(("content-type", content_type))
+        for key, val in (headers or {}).items():
+            response.headers.append((key, val))
+        if response._stream is not None:  # pragma: no cover - defensive
+            raise ValueError("static_route value must not be a stream")
+        static = (response.status, list(response.headers),
+                  bytes(response.body or b""))
+        return self.router.add(path, method, None, static=static)
+
+    def static(self, path: str, *, method: str = "GET",
+               status: int = 200) -> Callable[..., Any]:
+        """Decorator form of static_route: the function runs ONCE at
+        registration and its return value is served forever after.
+
+            @app.static("/version")
+            def version():
+                return {"version": "1.2.3"}
+        """
+        def decorator(handler: Callable[..., Any]) -> Callable[..., Any]:
+            value = handler()
+            if inspect.isawaitable(value):
+                raise TypeError("@app.static handler must be sync; it runs "
+                                "once at registration")
+            self.static_route(path, value, method=method, status=status)
+            return handler
+        return decorator
+
+    def health_route(self, path: str = "/healthz") -> Route:
+        """Dead-easy health check, served by the Rust fast path."""
+        return self.static_route(path, {"status": "ok"})
+
     def websocket(self, path: str, **opts: Any) -> Callable[..., Any]:
         def decorator(handler: Callable[..., Any]) -> Callable[..., Any]:
             self.router.add(path, "GET", handler, websocket=True, **opts)
@@ -287,6 +337,9 @@ class App:
     async def dispatch(self, request: Request, route: Route,
                        reader: Any = None, writer: Any = None) -> Response | None:
         request.app = self
+        if route.static is not None:
+            status, headers, body = route.static
+            return Response(body, status=status, headers=dict(headers))
         if route.websocket:
             await self._dispatch_ws(request, route, reader, writer)
             return None
@@ -344,6 +397,7 @@ class App:
     async def _dispatch_http(self, request: Request, route: Route) -> Response:
         # No uuid/timing/logger-bind/access-line unless access logging is
         # opted in for this request (see App.__init__).
+        assert route.handler is not None  # static routes handled in dispatch
         bound = self._bound_logger(request) if self._access_log_sampled() else None
         started = time.monotonic() if bound is not None else 0.0
         try:
@@ -431,6 +485,7 @@ class App:
         """
         plan = route.call_plan
         if plan is None:
+            assert route.handler is not None
             # Route added directly via app.router.add(), bypassing _add.
             plan = _build_call_plan(route.handler)
             route.call_plan = plan
@@ -504,6 +559,7 @@ class App:
         except (ValueError, ConnectionError):
             return
         facade = WsFacade(ws, self)
+        assert route.handler is not None
         try:
             result = route.handler(request, facade)
             if inspect.isawaitable(result):
@@ -579,20 +635,16 @@ class App:
     def run(self, host: str = "127.0.0.1", port: int = 8000,
             workers: int = 1) -> None:
         """Runs the app. Uses the Rust core when the wheel is installed;
-        otherwise the pure-Python engine. With workers > 1 on the Python
-        engine, each worker process binds the same port with SO_REUSEPORT
-        and the kernel load-balances. (The Rust engine is single-process
-        for now; workers > 1 there logs a warning instead of being
-        silently ignored.)"""
+        otherwise the pure-Python engine. With workers > 1, each worker
+        is its own process binding the same port with SO_REUSEPORT (the
+        kernel load-balances accepts); workers share nothing, so
+        in-process state (rooms, sessions, DI app-scope) is per-worker.
+        Worker processes are forked where fork is available; without it
+        workers > 1 falls back to one process with a warning."""
         if workers < 1:
             raise ValueError("workers must be >= 1")
         if rust_core is not None:
-            if workers > 1:
-                self.logger.warning(
-                    "workers_ignored_rust_engine", workers=workers,
-                    detail="rust engine runs one process; "
-                           "run N processes behind a balancer instead")
-            self._run_rust(host, port)
+            self._run_rust_workers(host, port, workers)
             return
         if workers > 1:
             import multiprocessing
@@ -613,16 +665,51 @@ class App:
         async with server:
             await server.serve_forever()
 
-    def _run_rust(self, host: str, port: int) -> None:
+    def _run_rust_workers(self, host: str, port: int, workers: int) -> None:
+        if workers == 1:
+            self._run_rust(host, port)
+            return
+        import multiprocessing
+
+        try:
+            ctx = multiprocessing.get_context("fork")
+        except ValueError:  # pragma: no cover - no fork on this platform
+            self.logger.warning(
+                "workers_no_fork", workers=workers,
+                detail="fork unavailable; running one Rust worker process")
+            self._run_rust(host, port)
+            return
+        children = []
+        for _ in range(workers - 1):
+            process = ctx.Process(
+                target=_rust_worker_entry, args=(self, host, port), daemon=True)
+            process.start()
+            children.append(process)
+        try:
+            self._run_rust(host, port, reuse_port=True)
+        finally:
+            # Graceful shutdown: stop workers, don't orphan listeners.
+            for process in children:
+                if process.is_alive():
+                    process.terminate()
+            for process in children:
+                process.join(timeout=5)
+
+    def _run_rust(self, host: str, port: int, reuse_port: bool = False) -> None:
         assert rust_core is not None
         core_server = rust_core.CoreServer()
         core_server.set_http_entry(self._rust_entry)
         core_server.set_ws_entry(self._rust_ws_entry)
         for route in self.router.routes:
-            if route.websocket:
-                core_server.add_ws_route(route.path)
+            if route.static is not None:
+                status, headers, body = route.static
+                route_id = core_server.add_static_route(
+                    route.method, route.path, status, headers, body)
+            elif route.websocket:
+                route_id = core_server.add_ws_route(route.path)
             else:
-                core_server.add_route(route.method, route.path)
+                route_id = core_server.add_route(route.method, route.path)
+            assert route_id == route.id, (route_id, route.id)
         self._run_startup_sync()
         core_server.configure(max_body=self.max_body, idle_timeout=65.0)
         if self.scheduler._jobs:
@@ -632,7 +719,7 @@ class App:
         self.logger.info("listening", host=host, port=port, engine="rust")
         # Handlers run on the background asyncio loop; the Rust bridge
         # schedules each coroutine onto it (into_future needs a loop).
-        core_server.serve(host, port, event_loop=_bg_loop())
+        core_server.serve(host, port, event_loop=_bg_loop(), reuse_port=reuse_port)
 
     def _run_startup_sync(self) -> None:
         try:
@@ -645,38 +732,26 @@ class App:
 
     # -- rust bridge ---------------------------------------------------------
     async def _rust_entry(self, py_request: Any) -> Any:
-        request = Request(
-            py_request.method, _target(py_request), "HTTP/1.1",
-            _headers_from(py_request),
-        )
-        request.body = bytes(py_request.body)
-        request.query = dict(py_request.query)
-        request.path_params = dict(py_request.params)
+        # Rust already routed: route_id + params come over the bridge.
+        # Python does not re-route, re-unquote or re-parse here.
+        request = Request._from_rust(py_request)
         request.app = self
-        route, params, allowed = self.router.resolve(request.method, request.path)
-        if route is None:
-            # Registered OPTIONS handlers resolve above; auto-OPTIONS is
-            # only the fallback when none is registered.
-            if request.method == "OPTIONS" and allowed:
-                return _rust_response(Response.empty(200, {"allow": ", ".join(allowed)}))
-            exc = (MethodNotAllowed(headers={"allow": ", ".join(allowed)}) if allowed
-                   else NotFound())
-            return _rust_response(await self.translate_error_async(exc))
-        request.path_params = params or {}
+        route_id = request.route_id
+        if route_id is None or not (0 <= route_id < len(self.router.routes)):
+            return _rust_response(Response.json(
+                {"error": "Not Found"}, status=404))
+        route = self.router.routes[route_id]
         response = await self._dispatch_http(request, route)
         return _rust_response(response)
 
     async def _rust_ws_entry(self, py_request: Any, py_ws: Any) -> None:
-        request = Request(
-            py_request.method, _target(py_request), "HTTP/1.1",
-            _headers_from(py_request),
-        )
-        request.body = bytes(py_request.body)
-        request.query = dict(py_request.query)
-        request.path_params = dict(py_request.params)
+        request = Request._from_rust(py_request)
         request.app = self
-        route, _params, _allowed = self.router.resolve(request.method, request.path)
-        if route is None or not route.websocket:
+        route_id = request.route_id
+        route = (self.router.routes[route_id]
+                 if route_id is not None
+                 and 0 <= route_id < len(self.router.routes) else None)
+        if route is None or not route.websocket or route.handler is None:
             with contextlib.suppress(Exception):
                 await py_ws.close(1000, "no such websocket route")
             return
@@ -689,7 +764,7 @@ class App:
             self.logger.error("ws_handler_failed",
                               error=f"{type(exc).__name__}: {exc}")
         finally:
-            # Rust rooms are app-level; the facade tracks membership.
+            facade.leave_all_rooms()
             with contextlib.suppress(Exception):
                 await py_ws.close(1000, "")
 
@@ -702,17 +777,6 @@ class App:
         if self.rooms is None:
             raise RuntimeError("app is not serving; no rooms to broadcast to")
         return self.rooms.broadcast(room, message, skip_slow=skip_slow)
-
-
-def _target(py_request: Any) -> str:
-    path = py_request.path
-    raw_query = py_request.raw_query
-    return f"{path}?{raw_query}" if raw_query else path
-
-
-def _headers_from(py_request: Any) -> Any:
-    from .http import Headers
-    return Headers([(k, v) for k, v in py_request.headers])
 
 
 def _rust_response(response: Response) -> Any:
@@ -755,16 +819,21 @@ class WsFacade:
         await self.send(json.dumps(value))
 
     async def receive(self) -> tuple[Any, ...]:
-        message = await self._impl.receive()
         if self._rust:
-            return _rust_message(message)
-        return message
+            # The Rust bridge exposes recv(), not receive().
+            return _rust_message(await self._impl.recv())
+        return await self._impl.receive()
 
     def pause(self) -> None:
-        self._impl.pause()
+        result = self._impl.pause()
+        if inspect.isawaitable(result):
+            # Rust pause is async; fire-and-forget on the running loop.
+            asyncio.ensure_future(result)
 
     def unpause(self) -> None:
-        self._impl.unpause()
+        result = self._impl.unpause()
+        if inspect.isawaitable(result):
+            asyncio.ensure_future(result)
 
     continue_flow = unpause
 
@@ -870,3 +939,21 @@ def _make_chain(request: Request, handler: Callable[..., Any],
 
         chain = apply
     return chain
+
+
+def _rust_worker_entry(app: App, host: str, port: int) -> None:
+    """Worker-process entry: die with the parent (Linux PDEATHSIG) so a
+    killed parent never orphans SO_REUSEPORT listeners. The parent's
+    blocking Rust serve cannot run Python signal handlers, so this is
+    the reliable shutdown path; elsewhere the parent terminates
+    children in its finally block."""
+    try:
+        import ctypes
+        import signal
+
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        pr_set_pdeathsig = 1
+        libc.prctl(pr_set_pdeathsig, signal.SIGTERM)
+    except Exception:  # noqa: BLE001,S110 - best effort, non-Linux
+        pass
+    app._run_rust(host, port, reuse_port=True)

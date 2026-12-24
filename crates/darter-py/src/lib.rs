@@ -10,7 +10,7 @@ use pyo3::types::{PyBytes, PyModule, PyTuple};
 
 use darter_core::http1;
 use darter_core::multipart::parse_multipart;
-use darter_core::router::{BoxedHandler, BoxedWsHandler, Router};
+use darter_core::router::{BoxedHandler, BoxedWsHandler, Router, StaticResponse};
 use darter_core::server::ServerConfig;
 use darter_core::sse::SseEvent;
 use darter_core::types::{Body, ChunkFuture, ChunkSource, Request, Response};
@@ -42,67 +42,136 @@ type SharedWs = Arc<tokio::sync::Mutex<ws::WebSocket<
 // ---------------------------------------------------------------------------
 
 #[pyclass(skip_from_py_object)]
-#[derive(Clone)]
 pub struct PyRequest {
-    pub inner: Request,
+    inner: std::sync::Mutex<Request>,
+    cached_body: std::sync::Mutex<Option<Py<PyBytes>>>,
+    cached_headers: std::sync::Mutex<Option<Py<PyAny>>>,
+    cached_query: std::sync::Mutex<Option<Py<PyAny>>>,
+    cached_params: std::sync::Mutex<Option<Py<PyAny>>>,
+}
+
+impl PyRequest {
+    fn new(inner: Request) -> Self {
+        PyRequest {
+            inner: std::sync::Mutex::new(inner),
+            cached_body: std::sync::Mutex::new(None),
+            cached_headers: std::sync::Mutex::new(None),
+            cached_query: std::sync::Mutex::new(None),
+            cached_params: std::sync::Mutex::new(None),
+        }
+    }
 }
 
 #[pymethods]
 impl PyRequest {
+    /// Id of the route Rust matched (registration order). Python dispatch
+    /// uses this directly; it never re-routes on the Rust engine.
+    #[getter]
+    fn route_id(&self) -> Option<usize> {
+        self.inner.lock().unwrap().route_id
+    }
+
     #[getter]
     fn method(&self) -> String {
-        self.inner.method.clone()
+        self.inner.lock().unwrap().method.clone()
     }
 
     #[getter]
     fn path(&self) -> String {
-        self.inner.path.clone()
+        self.inner.lock().unwrap().path.clone()
     }
 
     #[getter]
     fn raw_query(&self) -> String {
-        self.inner.raw_query.clone()
+        self.inner.lock().unwrap().raw_query.clone()
     }
 
     #[getter]
-    fn query(&self) -> std::collections::HashMap<String, String> {
-        self.inner.query.clone()
+    fn query<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(cached) = &*self.cached_query.lock().unwrap() {
+            return Ok(cached.bind(py).clone());
+        }
+        let value = self
+            .inner
+            .lock().unwrap()
+            .query
+            .clone()
+            .into_pyobject(py)?
+            .into_any()
+            .unbind();
+        *self.cached_query.lock().unwrap() = Some(value.clone_ref(py));
+        Ok(value.bind(py).clone())
     }
 
     #[getter]
-    fn headers(&self) -> Vec<(String, String)> {
-        self.inner.headers.clone()
+    fn headers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(cached) = &*self.cached_headers.lock().unwrap() {
+            return Ok(cached.bind(py).clone());
+        }
+        let value = self
+            .inner
+            .lock().unwrap()
+            .headers
+            .clone()
+            .into_pyobject(py)?
+            .into_any()
+            .unbind();
+        *self.cached_headers.lock().unwrap() = Some(value.clone_ref(py));
+        Ok(value.bind(py).clone())
     }
 
     #[getter]
-    fn params(&self) -> Vec<(String, String)> {
-        self.inner.params.clone()
+    fn params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(cached) = &*self.cached_params.lock().unwrap() {
+            return Ok(cached.bind(py).clone());
+        }
+        let value = self
+            .inner
+            .lock().unwrap()
+            .params
+            .clone()
+            .into_pyobject(py)?
+            .into_any()
+            .unbind();
+        *self.cached_params.lock().unwrap() = Some(value.clone_ref(py));
+        Ok(value.bind(py).clone())
     }
 
+    /// The body bytes, moved out of the Rust request on first access
+    /// (one Rust->Python copy total) and cached afterwards.
     #[getter]
-    fn body<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        Ok(PyBytes::new(py, &self.inner.body))
+    fn body<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        if let Some(cached) = &*self.cached_body.lock().unwrap() {
+            return cached.bind(py).clone();
+        }
+        let bytes = std::mem::take(&mut self.inner.lock().unwrap().body);
+        let value = PyBytes::new(py, &bytes).unbind();
+        *self.cached_body.lock().unwrap() = Some(value.clone_ref(py));
+        value.bind(py).clone()
     }
 
     fn header(&self, name: &str) -> Option<String> {
-        self.inner.header(name).map(|v| v.to_string())
+        self.inner.lock().unwrap().header(name).map(|v| v.to_string())
     }
 
     fn cookie(&self, name: &str) -> Option<String> {
-        self.inner.cookie(name)
+        self.inner.lock().unwrap().cookie(name)
     }
 
     fn last_event_id(&self) -> Option<String> {
-        self.inner.last_event_id()
+        self.inner.lock().unwrap().last_event_id()
     }
 
     fn multipart(&self, py: Python<'_>) -> PyResult<Vec<PyPart>> {
+        // Ensure the body is materialized (and cached) first.
+        let body = self.body(py);
         let content_type = self
             .inner
+            .lock().unwrap()
             .header("content-type")
             .unwrap_or_default()
             .to_string();
-        let parts = parse_multipart(&self.inner.body, &content_type)
+        let parts = parse_multipart(body.as_bytes(), &content_type)
             .map_err(|e| PyValueError::new_err(format!("{e}")))?;
         Ok(parts
             .into_iter()
@@ -305,9 +374,19 @@ impl ChunkSource for PyChunkSource {
 // The server object Python drives
 // ---------------------------------------------------------------------------
 
+// (method, path, kind, static payload) — kind: 0 http, 1 websocket,
+// 2 static fast-path with (status, headers, body). Plain tuples keep
+// pyo3's pyclass field conversion happy.
+type RouteTuple = (
+    String,
+    String,
+    u8,
+    Option<(u16, Vec<(String, String)>, Vec<u8>)>,
+);
+
 #[pyclass]
 pub struct CoreServer {
-    routes: Vec<(String, String, bool)>, // (method, path, is_websocket)
+    routes: Vec<RouteTuple>,
     http_entry: Option<Py<PyAny>>,
     ws_entry: Option<Py<PyAny>>,
     config: ServerConfig,
@@ -325,12 +404,37 @@ impl CoreServer {
         }
     }
 
-    fn add_route(&mut self, method: &str, path: &str) {
-        self.routes.push((method.to_string(), path.to_string(), false));
+    /// Register an HTTP route; returns its route_id (registration order,
+    /// matching the order routes were added).
+    fn add_route(&mut self, method: &str, path: &str) -> usize {
+        self.routes
+            .push((method.to_string(), path.to_string(), 0, None));
+        self.routes.len() - 1
     }
 
-    fn add_ws_route(&mut self, path: &str) {
-        self.routes.push(("GET".to_string(), path.to_string(), true));
+    fn add_ws_route(&mut self, path: &str) -> usize {
+        self.routes.push(("GET".to_string(), path.to_string(), 1, None));
+        self.routes.len() - 1
+    }
+
+    /// Register a response served entirely in Rust: requests to it never
+    /// cross into Python. Returns its route_id.
+    #[pyo3(signature = (method, path, status, headers, body))]
+    fn add_static_route(
+        &mut self,
+        method: &str,
+        path: &str,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    ) -> usize {
+        self.routes.push((
+            method.to_string(),
+            path.to_string(),
+            2,
+            Some((status, headers, body)),
+        ));
+        self.routes.len() - 1
     }
 
     fn set_http_entry(&mut self, entry: Py<PyAny>) {
@@ -362,20 +466,21 @@ impl CoreServer {
     /// Blocking serve. Call from the app's entry point; the Rust event loop
     /// owns everything from here. The GIL is released while serving, so
     /// Python handlers run normally on the tokio runtime's threads.
-    #[pyo3(signature = (host, port, event_loop=None))]
+    #[pyo3(signature = (host, port, event_loop=None, reuse_port=false))]
     fn serve(
-        &self,
+        &mut self,
         py: Python<'_>,
         host: &str,
         port: u16,
         event_loop: Option<Bound<'_, PyAny>>,
+        reuse_port: bool,
     ) -> PyResult<()> {
         if let Some(event_loop) = event_loop {
             let _ = TASK_LOCALS.set(pyo3_async_runtimes::TaskLocals::new(event_loop));
         }
         // Clone everything we need; `detach` forbids holding pyclass
         // borrows across the release.
-        let routes = self.routes.clone();
+        let routes = std::mem::take(&mut self.routes);
         let http_entry = self
             .http_entry
             .as_ref()
@@ -390,9 +495,17 @@ impl CoreServer {
             let router = Arc::new(build_router(routes, http_entry, ws_entry)?);
             let address = format!("{host}:{port}");
             pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
-                let listener = tokio::net::TcpListener::bind(&address)
-                    .await
-                    .map_err(|e| PyRuntimeError::new_err(format!("bind {address}: {e}")))?;
+                let listener = if reuse_port {
+                    let addr: std::net::SocketAddr = address
+                        .parse()
+                        .map_err(|e| PyRuntimeError::new_err(format!("addr {address}: {e}")))?;
+                    darter_core::server::reuseport_listener(addr)
+                        .map_err(|e| PyRuntimeError::new_err(format!("bind {address}: {e}")))?
+                } else {
+                    tokio::net::TcpListener::bind(&address)
+                        .await
+                        .map_err(|e| PyRuntimeError::new_err(format!("bind {address}: {e}")))?
+                };
                 darter_core::server::serve(listener, router, config)
                     .await
                     .map_err(|e| PyRuntimeError::new_err(e.to_string()))
@@ -407,7 +520,7 @@ impl CoreServer {
 // ---------------------------------------------------------------------------
 
 fn build_router(
-    routes: Vec<(String, String, bool)>,
+    routes: Vec<RouteTuple>,
     http_entry: Py<PyAny>,
     ws_entry: Option<Py<PyAny>>,
 ) -> PyResult<Router> {
@@ -424,8 +537,17 @@ fn build_router(
             }
         })
     });
-    for (method, path, is_ws) in routes {
-        if is_ws {
+    for (method, path, kind, payload) in routes {
+        match kind {
+            2 => {
+                let (status, headers, body) = payload.expect("static payload");
+                router.add_static(
+                    &method,
+                    &path,
+                    StaticResponse::new(status, headers, body),
+                );
+            }
+            1 => {
             let ws_entry = Python::attach(|py| {
                 ws_entry.as_ref().map(|entry| entry.clone_ref(py))
             })
@@ -436,9 +558,11 @@ fn build_router(
                     let _ = call_ws_entry(entry, request, socket).await;
                 })
             });
-            router.add_ws_raw(&path, handler);
-        } else {
-            router.add_raw(&method, &path, http_handler.clone());
+                router.add_ws_raw(&path, handler);
+            }
+            _ => {
+                router.add_raw(&method, &path, http_handler.clone());
+            }
         }
     }
     Ok(router)
@@ -446,35 +570,35 @@ fn build_router(
 
 async fn call_http_entry(entry: Py<PyAny>, request: Request) -> PyResult<Response> {
     let future = Python::attach(|py| -> PyResult<_> {
-        let py_request = Py::new(py, PyRequest { inner: request })?;
+        let py_request = Py::new(py, PyRequest::new(request))?;
         let coroutine = entry.bind(py).call1((py_request,))?;
         into_future(coroutine)
     })?;
     let value = future.await?;
     Python::attach(|py| -> PyResult<Response> {
-        let py_response: PyRef<PyResponse> = value.bind(py).extract()?;
-        Ok(py_response_to_core(py, &py_response))
+        let mut py_response: PyRefMut<PyResponse> = value.bind(py).extract()?;
+        Ok(py_response_to_core(py, &mut py_response))
     })
 }
 
-fn py_response_to_core(py: Python<'_>, py_response: &PyRef<'_, PyResponse>) -> Response {
+fn py_response_to_core(py: Python<'_>, py_response: &mut PyRefMut<'_, PyResponse>) -> Response {
+    // Move, don't clone: the PyResponse is discarded after this.
     let mut response = Response::new(py_response.status);
-    for (name, value) in &py_response.headers {
-        response.headers.push((name.clone(), value.clone()));
-    }
-    response.body = match &py_response.stream {
-        Some(source) => Body::Stream(Box::new(PyChunkSource { source: source.clone_ref(py) })),
-        None => match &py_response.body {
-            Some(bytes) => Body::Bytes(bytes.clone()),
+    response.headers = std::mem::take(&mut py_response.headers);
+    response.body = match py_response.stream.take() {
+        Some(source) => Body::Stream(Box::new(PyChunkSource { source })),
+        None => match py_response.body.take() {
+            Some(bytes) => Body::Bytes(bytes),
             None => Body::Empty,
         },
     };
+    let _ = py;
     response
 }
 
 async fn call_ws_entry(entry: Py<PyAny>, request: Request, socket: darter_core::router::OwnedWs) {
     let future = Python::attach(|py| -> PyResult<_> {
-        let py_request = Py::new(py, PyRequest { inner: request })?;
+        let py_request = Py::new(py, PyRequest::new(request))?;
         let py_socket = Py::new(
             py,
             PyWebSocket { ws: Arc::new(tokio::sync::Mutex::new(socket)) },

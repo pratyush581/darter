@@ -352,6 +352,11 @@ pub async fn write_response<W: AsyncWrite + Unpin>(
                 head.push_str(&format!("content-length: {}\r\n", bytes.len()));
             }
         }
+        Body::Shared(bytes) => {
+            if !no_body_status && !has_header("content-length") {
+                head.push_str(&format!("content-length: {}\r\n", bytes.len()));
+            }
+        }
         Body::Empty => {
             if !no_body_status && !has_header("content-length") {
                 head.push_str("content-length: 0\r\n");
@@ -372,10 +377,29 @@ pub async fn write_response<W: AsyncWrite + Unpin>(
         }
     }
     head.push_str("\r\n");
-    writer.write_all(head.as_bytes()).await?;
 
     if no_body {
+        writer.write_all(head.as_bytes()).await?;
         return writer.flush().await;
+    }
+    // Fixed bodies go out with the head in one vectored write (one
+    // syscall in the common case) instead of head-then-body writes.
+    match &response.body {
+        Body::Bytes(bytes) => {
+            write_vectored_all(writer, &[head.as_bytes(), bytes.as_slice()]).await?;
+            return writer.flush().await;
+        }
+        Body::Shared(bytes) => {
+            write_vectored_all(writer, &[head.as_bytes(), bytes.as_ref()]).await?;
+            return writer.flush().await;
+        }
+        Body::Empty => {
+            writer.write_all(head.as_bytes()).await?;
+            return writer.flush().await;
+        }
+        Body::Stream(_) => {
+            writer.write_all(head.as_bytes()).await?;
+        }
     }
     match &mut response.body {
         Body::Stream(source) => {
@@ -391,33 +415,62 @@ pub async fn write_response<W: AsyncWrite + Unpin>(
             }
             writer.flush().await
         }
-        Body::Bytes(bytes) => {
-            writer.write_all(bytes).await?;
-            writer.flush().await
-        }
-        Body::Empty => writer.flush().await,
+        // Fixed bodies were already written with the head above.
+        Body::Bytes(_) | Body::Shared(_) | Body::Empty => writer.flush().await,
     }
+}
+
+/// Write all slices, handling partial vectored writes.
+async fn write_vectored_all<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    slices: &[&[u8]],
+) -> io::Result<()> {
+    let mut bufs: Vec<io::IoSlice<'_>> =
+        slices.iter().map(|s| io::IoSlice::new(s)).collect();
+    let mut view: &mut [io::IoSlice<'_>] = &mut bufs;
+    while view.iter().any(|b| !b.is_empty()) {
+        let written = writer.write_vectored(view).await?;
+        if written == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "vectored write returned 0"));
+        }
+        io::IoSlice::advance_slices(&mut view, written);
+    }
+    Ok(())
 }
 
 async fn write_chunk<W: AsyncWrite + Unpin>(
     writer: &mut W,
     chunk: &[u8],
 ) -> io::Result<()> {
-    writer
-        .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
-        .await?;
-    writer.write_all(chunk).await?;
-    writer.write_all(b"\r\n").await?;
+    let size_line = format!("{:x}\r\n", chunk.len());
+    write_vectored_all(writer, &[size_line.as_bytes(), chunk, b"\r\n"]).await?;
     writer.flush().await
 }
 
 pub fn http_date() -> String {
-    // RFC 7231 date without pulling chrono: seconds-precision UTC from the
-    // unix epoch is enough for a Date header.
+    // RFC 7231 date without pulling chrono. Cached at 1s granularity:
+    // formatting civil-from-days per response is wasted work when the
+    // header only changes once a second.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<(u64, String)>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new((0, String::new())));
+    if let Ok(guard) = cache.lock() {
+        if guard.0 == now && !guard.1.is_empty() {
+            return guard.1.clone();
+        }
+    }
+    let formatted = format_http_date(now);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = (now, formatted.clone());
+    }
+    formatted
+}
+
+fn format_http_date(now: u64) -> String {
     let days = now / 86_400;
     let secs = now % 86_400;
     let (year, month, day) = civil_from_days(days as i64);
