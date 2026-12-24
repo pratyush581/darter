@@ -1,11 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 140" role="img" aria-label="Darter">
-  <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#00897b"/><stop offset="1" stop-color="#004d40"/></linearGradient></defs>
-  <g transform="translate(8,8) scale(1.94)">
-    <rect width="64" height="64" rx="14" fill="url(#g)"/>
-    <path d="M8 40h14M8 47h12M8 54h9" stroke="#80cbc4" stroke-width="3" stroke-linecap="round"/>
-    <path d="M19 45 52 12" stroke="#fff" stroke-width="4.5" stroke-linecap="round"/>
-    <path d="M52 12 42 14l8 8z" fill="#ff5722"/><path d="M19 45 13 36l13 2z" fill="#ff5722"/><path d="M19 45l9 6-2-13z" fill="#ffab91"/>
-  </g>
-  <text x="160" y="82" font-family="Inter,system-ui,-apple-system,'Segoe UI',sans-serif" font-size="72" font-weight="800" letter-spacing="-2" fill="#0f172a">darter</text>
-  <text x="164" y="116" font-family="Inter,system-ui,sans-serif" font-size="21" fill="#475569">async Python · Rust core</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 160" role="img" aria-label="Darter">
+<g transform="translate(8,16)">
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#123a4a"/><stop offset="1" stop-color="#081c28"/></linearGradient>
+<linearGradient id="wing" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#0d9488"/><stop offset="1" stop-color="#5eead4"/></linearGradient>
+<linearGradient id="wing2" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fbbf24"/><stop offset="1" stop-color="#f59e0b"/></linearGradient>
+</defs>
+<rect width="128" height="128" rx="28" fill="url(#bg)"/>
+<circle cx="26" cy="102" r="4.5" fill="#2dd4bf" opacity=".3"/>
+<circle cx="40" cy="88" r="6" fill="#2dd4bf" opacity=".55"/>
+<circle cx="54" cy="74" r="7.5" fill="#2dd4bf" opacity=".85"/>
+<path d="M34 58 L108 26 L76 94 L62 70 Z" fill="url(#wing)"/>
+<path d="M34 58 L108 26 L62 70 Z" fill="url(#wing2)"/>
+</g>
+<text x="158" y="88" font-family="Inter, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="72" font-weight="800" letter-spacing="-2" fill="#0f2e3d">darter</text>
+<text x="161" y="122" font-family="Inter, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif" font-size="21" font-weight="600" letter-spacing="3.5" fill="#5b7a8a">ASYNC PYTHON · RUST CORE</text>
 </svg>
