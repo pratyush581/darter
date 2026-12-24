@@ -39,6 +39,10 @@ jobs:
       - name: Smoke-test wheel (install + import + rust core present)
         run: |
           pip install dist/*.whl
+          # Run outside the repo: from the repo root, the local darter/
+          # package shadows the installed wheel and has no _core.so in a
+          # fresh checkout, so has_rust_core() would be False.
+          cd "$RUNNER_TEMP"
           python -c "import darter; app = darter.App(); assert app.has_rust_core(), 'rust core missing from wheel'; print('wheel smoke ok, rust core present')"
       - uses: actions/upload-artifact@v4
         with:
