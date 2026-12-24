@@ -1,84 +1,160 @@
 # Darter
 
-The small, fast, dead-easy web framework: FastAPI/Litestar ergonomics with a
-Rust core and a tiny footprint, with websockets, SSE and file upload/download
-as first-class features. Built for an agentic chat app at the scale of
-millions of users: long-lived sessions, streamed LLM tokens, event-sourced
-resume after drops, tiered load shedding.
+**A small, fast, dead-easy async web framework for Python — FastAPI/Litestar
+ergonomics, a Rust core, websockets/SSE/uploads as first-class citizens.**
+Handlers stay plain async Python; routing, parsing and static routes run in
+Rust when the wheel is installed, and everything still works (same API) on
+the pure-Python engine when it isn't. Zero runtime dependencies on
+Python ≥3.11 (YAML config needs the `yaml` extra; Python 3.10 needs `tomli`).
+
+📖 **Documentation: https://pratyush581.github.io/darter/**
+🤖 **For coding agents:** [`llms.txt`](llms.txt) · [`AGENTS.md`](AGENTS.md)
+📊 **Honest status:** [`docs/status.md`](docs/status.md) — shipped vs planned, no phantom features.
+
+## Install
+
+```bash
+pip install darter            # when published; today: pip install -e .
+pip install "darter[yaml]"    # + YAML config support
+```
+
+Requires Python ≥3.10. The Rust core ships as one abi3 wheel
+(`darter._core`, built with maturin); without it Darter falls back to its
+pure-Python asyncio engine — same API, everything still runs.
+
+## Hello world (10 lines, actually runs)
 
 ```python
 import darter
 
 app = darter.App()
+app.health_route()  # GET /healthz, served by the Rust fast path
 
 @app.get("/users/{user_id}")
-async def get_user(user_id: int, limit: int = 10, db: Database = darter.DI(Database)):
+async def get_user(user_id: int, limit: int = 10):
     return {"user_id": user_id, "limit": limit}
 
-darter.App(...).run()  # or app.run("0.0.0.0", 8000)
+app.run("127.0.0.1", 8000)  # workers=4 for SO_REUSEPORT worker processes
 ```
 
-Zero runtime dependencies; the Python API needs nothing but the standard
-library. The HTTP/routing/websocket/SSE/multipart hot path is Rust
-(`darter._core`, built with maturin, one abi3 wheel per platform); when the
-wheel is not installed Darter falls back to its pure-Python engine — same
-API, everything still runs.
+```bash
+curl localhost:8000/users/42?limit=5   # {"user_id": 42, "limit": 5}
+curl localhost:8000/healthz            # {"status": "ok"}
+```
 
-## Highlights
+> **What this means:** `{user_id}` in the path becomes the `user_id`
+> argument, converted to `int` because you annotated it. `limit` comes from
+> the query string, defaulting to 10. Returning a `dict` sends JSON.
+> That's the whole model — no request/response classes to subclass.
+
+## Why Darter?
+
+| | Darter | FastAPI | Litestar |
+|---|---|---|---|
+| Handler style | async Python, type-hint params | async Python, pydantic models | async Python, dataclass/pydantic |
+| Server core | **Rust** (PyO3) + Python fallback | uvicorn (httptools/uvloop) | uvicorn |
+| Websockets | pause/unpause flow control, rooms, resume pattern | basic | basic + channels |
+| SSE | first-class: typed events, ids, retry, keepalive, resume | manual | first-class |
+| Upload limits | declarative on the route (`max_size`, `types`) | manual | manual |
+| Static/health routes | **served in Rust, zero Python crossing** | Python per request | Python per request |
+| Dependencies | **none** (≥3.11) | starlette + pydantic + … | several |
+| OpenAPI generation | ❌ not yet | ✅ | ✅ |
+| Body-model validation | ❌ not yet | ✅ pydantic | ✅ |
+
+Honest trade: if you need OpenAPI or pydantic validation today, use
+FastAPI/Litestar. If you need long-lived connections, streaming, flow
+control and a tiny footprint, Darter is built for exactly that.
+
+## Benchmarks (measured, not marketing)
+
+Hello-JSON, keep-alive, access log off, same handler shape everywhere.
+**2026-12-23, 4-core VM, Python 3.12, darter Rust core (release abi3 wheel),
+FastAPI/Litestar on uvicorn.** Client: `benchmarks/run.py` asyncio,
+50 keep-alive connections, 5s after 1s warmup, 0 errors in every row.
+Client and server shared the box — same-box comparison, not a capacity
+ceiling (the Python client saturates first on the static route).
+
+| Case | req/s | p50 | p99 |
+|---|---:|---:|---:|
+| darter `/` workers=1 | 7,824 | 4.66ms | 35.63ms |
+| darter `/` workers=4 | 11,200 | 1.86ms | 60.25ms |
+| darter `/healthz` static workers=1 | 48,460 | 0.83ms | 12.76ms |
+| darter `/healthz` static workers=4 | 44,123 | 0.86ms | 15.97ms |
+| darter `/users/42?limit=10` workers=1 | 7,757 | 5.16ms | 28.24ms |
+| FastAPI `/` workers=1 | 8,713 | 5.47ms | 9.27ms |
+| FastAPI `/` workers=4 | 9,894 | 3.95ms | 48.72ms |
+| Litestar `/` workers=1 | 13,414 | 3.18ms | 12.23ms |
+| Litestar `/` workers=4 | 12,240 | 1.51ms | 63.10ms |
+
+Honest read: the Python-handler path is in FastAPI's class, still behind
+Litestar (one background asyncio loop + GIL per worker, stdlib `json`).
+Workers help darter most (+43% at 4). The Rust static fast path is ~6×
+the handler path even measured through a Python client — 48k req/s is a
+floor, not a ceiling. Nothing here is near 1M req/s, and no
+Python-per-request design will be; Rust-served trivial/cached routes are
+the only route to that class. Reproduce: `python benchmarks/run.py`,
+details in [`benchmarks/README.md`](benchmarks/README.md).
+
+## Features
 
 | Area | How it feels |
 |---|---|
-| HTTP core | all methods + custom (`methods=("PURGE",)`), `{param}` routes, query/header/cookie access, exception→response mapping via `@app.error` |
-| Websockets | `@app.websocket`, `ws.send_json`, close codes, auto-pong, **`ws.pause()` / `ws.unpause()`** flow control, rooms + broadcast, **resume after drop** via the event-sourced session log |
-| SSE | `@app.sse("/events")` returning an async source; typed events, ids, `retry:` hints, keep-alive comments, `request.last_event_id()` for resume |
-| Uploads | declarative on the route: `max_size="10MB"`, `types=["image/*", ".pdf"]`; streaming multipart parser |
-| Downloads | `darter.send_file(request, path, filename=..., download=True)` — streaming, Range/206, content-disposition |
-| DI | type-hint driven; `app.provide(Type, factory, scope="app"|"request"|"transient")`, lazy providers (`DI(T, lazy=True)`), test overrides `app.override(Type, fn)` |
-| Config | `App(config="settings.yaml")` — YAML/TOML/JSON, `DARTER_DB__URL`-style env overrides, typed access (`cfg.db.url`) |
-| Runtime | structured JSON logging per request, `app.spawn(...)` fire-and-forget, `@app.schedule(seconds)` jobs, `retry()` with backoff+jitter, `CircuitBreaker`, pooled `Upstream` client with streaming passthrough, `run_blocking()` off the loop |
-| Scale | one tokio task per connection (no thread-per-connection), tiered load shedding, `app.run(workers=N)` SO_REUSEPORT worker processes (both engines), Rust fast-path static routes (`app.health_route()`, `app.static_route(...)`, `@app.static(...)`) served without crossing into Python |
+| HTTP | all methods + custom (`methods=("PURGE",)`), `{param}` routes, query/header/cookie access, `@app.error` exception mapping, middleware |
+| Websockets | `@app.websocket`, `ws.send_json`, auto-pong, **`ws.pause()`/`ws.unpause()`** flow control, rooms + broadcast, resume-after-drop pattern via the session event log |
+| SSE | `@app.sse("/events")` async generator; typed events, ids, `retry:` hints, keep-alive, `request.last_event_id()` resume |
+| Uploads | declarative: `max_size="10MB"`, `types=["image/*", ".pdf"]`; streaming multipart parser for large files |
+| Downloads | `await darter.send_file(request, path, download=True)` — streaming, Range/206 |
+| DI | type-hint driven; `app.provide(Type, factory, scope="app"\|"request"\|"transient")`, lazy, `app.override(...)` for tests |
+| Config | `App(config="settings.toml")` — TOML/JSON/YAML, `DARTER_DB__URL` env overrides, typed dataclass validation, `cfg.db.url` |
+| Runtime | `app.spawn(...)`, `@app.schedule(seconds)`, `retry`, `CircuitBreaker`, pooled `Upstream` client, `run_blocking` (in `darter.runtime`) |
+| Scale | `app.run(workers=N)` SO_REUSEPORT processes, tiered load shedding (Python engine), Rust fast-path static routes |
 
-## Websocket resume, end to end
+## Architecture
 
-Every chat session is an append-only event log (`darter.sessions.SessionStore`).
-On drop, the client reconnects with its cursor (`/chat/{id}?after=N`) and the
-server replays everything after it. See `examples/chat.py`.
+```mermaid
+flowchart LR
+    C[Client] --> R[Rust core<br/>parse · route · static fast path]
+    R -->|static/health route| C
+    R -->|route_id + params| P[Python handler<br/>async, your code]
+    P --> R
+    R -.->|no wheel installed| F[Pure-Python engine<br/>same API]
+```
 
-## Running
+```
+darter/               Python API (stdlib only)
+  app.py              App: decorators, DI dispatch, middleware, errors
+  http.py             pure-Python asyncio HTTP/1.1 engine (fallback)
+  router.py           hash + trie router
+  websocket.py sse.py files.py di.py config.py runtime.py sessions.py
+crates/darter-core/   Rust: server, http1, router, ws, sse, multipart
+crates/darter-py/     PyO3 bridge (abi3): Rust loop calling Python handlers
+docs/                 this documentation site (MkDocs Material)
+benchmarks/           measured comparisons + runner
+tests/                pytest suite over real sockets
+```
+
+## Develop
 
 ```bash
-pip install -e '.[dev]'
-pytest -q                 # python engine test suite
-cargo test --workspace    # rust core test suite
-maturin build -m crates/darter-py/Cargo.toml   # build darter._core
-python examples/chat.py   # the agentic chat example
-```
-
-## Layout
-
-```
-darter/               Python API (pure Python, stdlib only)
-  http.py             asyncio HTTP/1.1 engine (fallback)
-  router.py router + params
-  websocket.py        ws framing, flow control, rooms
-  sse.py files.py di.py config.py runtime.py sessions.py
-crates/darter-core/   Rust core: server, http1, router, ws, sse, multipart
-crates/darter-py/     PyO3 bindings: Rust event loop calling Python handlers
-tests/                pytest suite (real sockets)
-.github/workflows/    CI: cargo test/clippy, maturin wheel, pytest matrix
+pip install -e '.[dev,yaml]'
+python -m pytest -q                 # Python engine suite (54+ tests)
+cargo test --workspace              # Rust core suite
+cargo clippy --workspace --all-targets -- -D warnings
+maturin build -m crates/darter-py/Cargo.toml   # build darter._core wheel
+python examples/chat.py             # agentic chat example (WS + SSE + upload)
+python benchmarks/run.py            # darter vs FastAPI vs Litestar
+mkdocs serve                        # docs at http://127.0.0.1:8000
 ```
 
 ## Honest state of v0.1
 
-- Rust core: HTTP/1.1 server (buffered bodies, chunked streaming responses),
-  hash+trie router with route-id dispatch (Python never re-routes),
-  websocket framing + flow control, SSE formatting, multipart parsing,
-  static fast-path routes, SO_REUSEPORT workers — all tested. PyO3 bridge
-  is wired end to end (abi3 wheel); request-body streaming over the
-  bridge and io_uring are next. Full honest accounting: `docs/status.md`;
-  measured numbers: `benchmarks/README.md`.
-- Python engine: fully featured (it is the reference implementation and the
-  fallback).
-- The 500K–1M connection numbers need real hardware benches; the
-  architecture (event-driven, shared-nothing workers, shedding) is in place
-  for them.
+Alpha. The Rust core, route-id dispatch, workers and static fast path are
+tested and benchmarked above. Not yet: OpenAPI, body validation,
+TLS/HTTP2, io_uring, durable session backends, request-body streaming
+over the Rust bridge. Sessions are in-memory per worker. The
+500K–1M-connection target is architecture, not a measured claim.
+Full accounting: [`docs/status.md`](docs/status.md).
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).

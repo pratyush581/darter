@@ -1,0 +1,112 @@
+# Routes and handlers
+
+A route connects a URL and HTTP method to a Python function.
+You write the function; Darter reads its parameters, calls it, and turns its return value into a response.
+
+!!! tip "What this means"
+    No classes, no registration boilerplate, no response objects required. Annotate a parameter `int` and Darter converts the text from the URL for you — or replies `400` if it cannot.
+
+## Basic example
+
+```python
+import darter
+
+app = darter.App()
+
+@app.get("/users/{user_id}/items")
+async def items(request, user_id: int, limit: int = 10, q: str = ""):
+    return {"user_id": user_id, "limit": limit, "q": q,
+            "auth": request.header("authorization"),
+            "session": request.cookies.get("session")}
+# GET /users/42/items?limit=3&q=hi ; /users/abc/items -> 400
+
+if __name__ == "__main__":
+    app.run("127.0.0.1", 8000)
+```
+
+Three kinds of parameter are filled in automatically:
+
+- **Path parameters** — `user_id` matches `{user_id}` in the path.
+- **Query parameters** — `limit` and `q` come from `?limit=3&q=hi`; the default is used when absent.
+- **The request** — a parameter named `request`, or annotated `Request`, receives the whole request object.
+
+Headers, cookies and the body are read off `request`; there is no parameter injection for them.
+
+## Methods and route options
+
+| Decorator | Matches |
+|---|---|
+| `@app.get/post/put/patch/delete/head/options(path, **opts)` | That one method |
+| `@app.route(path, methods=("GET", "POST"), **opts)` | Every method listed, including custom ones |
+
+```python
+@app.route("/thing", methods=("GET", "POST", "PURGE"), name="thing")
+async def thing(request): ...          # sync def handlers also allowed
+@app.get("/users/{user_id}", name="user")
+async def get_user(user_id: int): ...
+url = app.router.url_for("user", user_id=42)   # "/users/42"
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `name` | `None` | Name for `app.router.url_for(name, **params)` |
+| `max_size` | `None` | Per-route body cap, e.g. `"10MB"` (see Uploads) |
+| `types` | `None` | Allowed upload types, e.g. `["image/*", ".pdf"]` |
+| `stream_body` | `False` | Stream the body instead of buffering it |
+
+Unknown options raise `TypeError` at decoration time, so typos fail loudly at startup.
+
+## What you can return
+
+| Return | Response |
+|---|---|
+| `dict` / `list` | JSON, `200` |
+| `str` | `text/plain`, `200` |
+| `bytes` / `bytearray` | `application/octet-stream`, `200` |
+| `None` | `204`, empty |
+| `(status, payload)` | Payload coerced as above, status overridden |
+| `darter.Response` | Sent as-is |
+| Async generator | Streamed as `text/event-stream` (see SSE) |
+
+For full control, build a `Response` yourself:
+
+```python
+@app.post("/echo")
+async def echo(request):
+    data = await request.json()
+    resp = darter.Response.json({"got": data}, status=201)
+    resp.set_cookie("session", "abc123", max_age=60, same_site="Lax")
+    return resp
+```
+
+`Response` also offers `.text()`, `.html()`, `.redirect()`, `.stream()` and `.empty()` classmethods.
+
+## Reading the request
+
+| Access | Gives you |
+|---|---|
+| `request.method`, `request.path`, `request.path_params` | Method, decoded path, raw path captures |
+| `request.query` | `dict[str, str]`, last value wins, blanks kept |
+| `request.header(name)`, `request.headers`, `request.cookies` | Headers (case-insensitive) and cookies |
+| `request.body` | Buffered body `bytes` — a property, **not** awaitable |
+| `await request.json()` / `.text()` / `.form()` | Parsed body (`form()` is urlencoded only) |
+| `request.state` | Free-form dict for your middleware to stash data |
+
+Parameter conversion supports `int`, `float`, `bool` (`true/1/yes/on/false/0/no/off`) and `str`, including `Optional[X]`. Any other annotation receives the raw string. A required parameter with no path/query/default match replies `400` with `"missing parameter: x"`.
+
+## Advanced / internals
+
+- Paths are literals or whole-segment `{name}` captures. A literal route beats a parameter route, and the trie backtracks, so `/a/b/c` and `/a/{x}/d` coexist correctly.
+- `HEAD` falls back to the `GET` handler with the body suppressed; an explicit `@app.head` wins. Unregistered `OPTIONS` on a known path auto-replies `200` with an `Allow` header.
+- Unknown path → `404`; known path, wrong method → `405` with `Allow`. These are produced before dispatch, so middleware does not run for them.
+- Parameter resolution order is cached per handler: path → `Request` → `DI(...)` marker → provider-by-type → query → default.
+- Decorators return your function unchanged, so handlers stay plain, testable Python functions and can be stacked.
+
+## Common mistakes
+
+- **Expecting `{id:int}` converters, wildcards or catch-alls.** They do not exist; conversion comes from the parameter annotation.
+- **`methods="GET"`** — a bare string iterates character by character. Always pass a tuple: `methods=("GET",)`.
+- **`app.url_for(...)`** — there is no such method; use `app.router.url_for(...)`.
+- **Expecting OpenAPI generation, request-body validation, or built-in CORS.** Darter has none of these. Validate `await request.json()` yourself, and write CORS as middleware if you need it.
+- **Bad JSON is a `500`, not a `400`.** `request.json()` raises `json.JSONDecodeError`, which is not mapped. Catch it if clients may send invalid JSON.
+- **Multi-value query params** (`?tag=a&tag=b`) collapse to the last value; there is no list form.
