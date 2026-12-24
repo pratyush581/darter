@@ -10,7 +10,7 @@ hide:
 
 <div class="darter-hero" markdown>
 
-<div class="darter-hero__bolt">⚡</div>
+<img class="darter-hero__logo" src="assets/logo.svg" alt="Darter logo" width="112" height="112">
 
 # Darter
 
@@ -25,7 +25,7 @@ SSE / uploads as first-class citizens.
 [Honest status](status.md){ .md-button }
 
 <p class="darter-hero__badges">
-Python 3.10–3.13 · MIT · alpha v0.1 · PyPI coming soon (install from source today)
+Python 3.10–3.13 · MIT · alpha · <a href="https://pypi.org/project/darter/">PyPI</a> · <a href="https://github.com/pratyush581/darter">GitHub</a>
 </p>
 
 </div>
@@ -87,9 +87,8 @@ ship with both.
     `dependencies = ["darter>=0.1,<0.2"]` under `[project]` — and
     `pip install .` (this is also the form uv reads).
 
-    Python ≥3.10. Runtime deps: `msgspec` (stdlib fallback), `tomli` on
-    3.10. PyPI publication pending: until it lands, install from a
-    checkout (`git clone ... && cd darter && uv sync`). On Alpine/musl
+    Python ≥3.10. Runtime deps: `msgspec`, `tomli` on 3.10. Wheels for
+    Linux x86_64/aarch64, macOS arm64, Windows x86_64. On Alpine/musl
     the manylinux Rust wheel cannot load and Darter falls back to the
     pure-Python engine — check `app.has_rust_core()`; Debian slim images
     get the Rust core.
