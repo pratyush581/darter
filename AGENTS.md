@@ -46,6 +46,16 @@ darter/               Python API (pure Python, stdlib only)
   sessions.py         event-sourced in-memory session log
   errors.py           HTTPError hierarchy, error-handler registry
   logs.py             structured JSON logging, access-log settings
+  auth.py             OAuth2/JWT+JWKS, API keys, sessions+CSRF (Phase 5)
+  kernel.py           rate-limit/idempotency/cache (Rust stores, per-worker)
+  pagination.py       signed cursor pagination (list + SQLite)
+  jobs.py             durable single-host SQLite job queue + worker
+  webhooks.py         HMAC-signed webhook delivery + retries/DLQ
+  storage.py          local + S3 storage, presigned URLs (S3 put buffered)
+  tenancy.py          tenant resolution + per-tenant config overlay
+  audit.py            audit log, redaction, sinks, middleware
+  flags.py            feature flags: rollout, targeting, kill switches
+  admin.py            deny-by-default read-only admin page
 crates/darter-core/   Rust core: server, http1, router, ws, sse, multipart
 crates/darter-py/     PyO3 bindings: Rust event loop calling Python handlers
 tests/                pytest suite (real sockets; app.serve = Python engine)
@@ -107,12 +117,17 @@ llms.txt, docs/llms.txt, docs/llms-full.txt   agent-readable API summaries (keep
   TypedDict/pydantic/msgspec body params ARE validated, 422 on failure),
   `app.url_for` (it is `app.router.url_for`), `APIRouter`-style
   grouping, `{id:int}` converters, multi-value query params,
-  durable/cross-worker sessions, TLS/HTTP2. (Built in, do not document
-  as absent: CORS, request-id/gzip/rate-limit middleware, lifespan +
-  `on_startup`/`on_shutdown`, `{name:path}` catch-all routes +
-  `app.static_files`, header/cookie/query injection, background
-  tasks, templates, cookie set/delete, api-key/bearer auth helpers,
-  `darter run` CLI.) Document absences as absences.
+  durable/cross-worker sessions, TLS/HTTP2, shared-store rate
+  limiting, cross-host job queue, S3 multipart upload. (Built in, do
+  not document as absent: CORS, request-id/gzip/rate-limit middleware,
+  lifespan + `on_startup`/`on_shutdown`, `{name:path}` catch-all
+  routes + `app.static_files`, header/cookie/query injection,
+  background tasks, templates, cookie set/delete, api-key/bearer/
+  oauth2 helpers, `darter run` CLI, and Phase 5: JWT/JWKS + API-key +
+  session auth with Swagger PKCE redirect, kernel
+  rate-limit/idempotency/cache, cursor pagination, durable SQLite
+  jobs, signed webhooks, local/S3 storage, tenancy, audit, feature
+  flags, deny-by-default admin.) Document absences as absences.
 - **Exact signatures.** `docs/api.md` and `llms*.txt` carry exact
   signatures with defaults; if you change a signature, update them in
   the same change, and keep `llms.txt` and `docs/llms.txt` identical.

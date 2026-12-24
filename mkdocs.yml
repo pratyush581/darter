@@ -59,6 +59,12 @@ theme:
 extra_css:
   - stylesheets/extra.css
 
+# Pin mermaid ourselves: Material otherwise lazy-loads it from unpkg,
+# and a blocked/slow CDN leaves every flowchart as raw code.
+extra_javascript:
+  - https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.min.js
+  - javascripts/mermaid-init.js
+
 markdown_extensions:
   - abbr
   - admonition
@@ -100,6 +106,10 @@ nav:
       - Logging: tutorial/logging.md
       - Middleware & errors: tutorial/middleware-errors.md
       - Battle-ready (CORS, security, health): tutorial/battle-ready.md
+      - "Auth: OAuth2/JWT, API keys, sessions": tutorial/auth.md
+      - Rate limiting, idempotency, caching: tutorial/rate-limit-idempotency-cache.md
+      - Pagination, jobs, webhooks, storage: tutorial/pagination-jobs-webhooks-storage.md
+      - Tenancy, audit, flags & admin: tutorial/tenancy-audit-flags-admin.md
       - CLI, lifespan & modern apps: tutorial/modern-apps.md
       - Testing: tutorial/testing.md
       - Uploads & downloads: tutorial/uploads-downloads.md

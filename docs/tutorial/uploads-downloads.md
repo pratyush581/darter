@@ -26,9 +26,9 @@ flowchart TD
     B -->|no: buffered| C[Framework reads whole body<br/>into memory, checks max_size + types]
     C -->|too big| E413[413 Payload Too Large<br/>handler never runs]
     C -->|wrong type| E415[415 Unsupported Media Type<br/>handler never runs]
-    C -->|ok| D[Your handler: request.parts()]
-    B -->|yes: streaming| F[Your handler reads chunks<br/>request.body_stream]
-    F --> G[You wire MultipartParser + UploadGuard<br/>and write chunks to disk]
+    C -->|ok| D["Your handler: request.parts()"]
+    B -->|yes: streaming| F["Your handler reads chunks<br/>request.body_stream"]
+    F --> G["You wire MultipartParser + UploadGuard<br/>and write chunks to disk"]
     G -->|guard trips| E2[413 / 415 raised in your handler]
 ```
 

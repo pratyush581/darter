@@ -222,6 +222,10 @@ is built for exactly that.
 | Scale | `app.run(workers=N)` SO_REUSEPORT processes, tiered load shedding, Rust fast-path static routes |
 | Modern apps | `darter run app:app` CLI (+ dev `--reload`), `App(lifespan=...)` + `on_startup`/`on_shutdown`, `BackgroundTasks` after-response, `app.static_files(...)`, `add_request_id`/`add_gzip`/`add_rate_limit`, templates (Jinja2 extra), cookie set/delete, `api_key_dependency`/`bearer_dependency` — [tutorial](docs/tutorial/modern-apps.md) |
 | Testing | `darter.testing.TestClient` — sync, real sockets, ephemeral port |
+| Auth | `darter.auth`: OAuth2/JWT verification (JWKS, RS256/ES256 via `darter[auth]` extra, HS256 stdlib), API keys, multi-header tokens, signed session cookies + CSRF; Swagger Authorize runs the real PKCE redirect (`/docs/oauth2-redirect`) — [tutorial](docs/tutorial/auth.md) |
+| Kernel | `darter.kernel`: token-bucket rate limiting, idempotency keys, single-flight cache — sharded Rust stores with Python fallback, **per worker** (effective limit = N × configured at workers=N) — [tutorial](docs/tutorial/rate-limit-idempotency-cache.md) |
+| Data | signed cursor pagination, durable SQLite jobs (leases/retries/dead letters, single-host), signed webhooks with retries, local + S3 storage with presigned URLs (S3 put is single-part buffered) — [tutorial](docs/tutorial/pagination-jobs-webhooks-storage.md) |
+| Platform | tenancy (header/subdomain/path/JWT), audit log with redaction, feature flags with %-rollout + kill switch, deny-by-default read-only admin page (`app.mount_admin(...)`, 404 without a token) — [tutorial](docs/tutorial/tenancy-audit-flags-admin.md) |
 
 ## How do I…?
 
@@ -232,10 +236,12 @@ is built for exactly that.
 | Run without a `main.py`? | `darter run app:app --host 0.0.0.0 --port 8000 --workers 2` — [modern apps](docs/tutorial/modern-apps.md#cli-darter-run) |
 | Examples to copy? | [`examples/`](examples/) — chat, CRUD+sqlite, upload service, each with README + smoke test |
 | Dev vs prod config, secrets? | `App(env="prod", config="config/{env}.toml")` / `DARTER_ENV`, secrets via `DARTER_*` overrides — [config](docs/tutorial/config.md) |
-| Protect a route? | Security scheme (docs) + `Depends` enforcement (401) — [worked example](docs/tutorial/battle-ready.md#protecting-a-route-end-to-end) |
+| Protect a route? | Security scheme (docs) + `Depends` enforcement (401) — [worked example](docs/tutorial/battle-ready.md#protecting-a-route-end-to-end); JWT/OAuth2/API-key/session auth — [auth tutorial](docs/tutorial/auth.md) |
+| Rate-limit / dedupe retries / cache? | `darter.kernel` middleware + `@cache` (Rust stores, per worker) — [tutorial](docs/tutorial/rate-limit-idempotency-cache.md) |
+| Durable background job? | `darter.jobs` SQLite queue + worker (single-host) — [tutorial](docs/tutorial/pagination-jobs-webhooks-storage.md) |
 | Upload a big file / show progress? | Streaming route + `MultipartParser`/`UploadGuard` — [uploads](docs/tutorial/uploads-downloads.md) |
 | Pause for user approval mid-task? | `await ws.gate("approve", timeout=120)` — [websockets](docs/tutorial/websockets.md#pause-for-user-approval-wsgate) |
-| Background job / retry / circuit breaker? | `app.spawn` / `@app.schedule` / `darter.runtime` — [background jobs](docs/tutorial/background-jobs.md) |
+| Background job / retry / circuit breaker? | In-process: `app.spawn` / `@app.schedule` / `darter.runtime` — [background jobs](docs/tutorial/background-jobs.md); durable: `darter.jobs` |
 | Debug with logs? | Structured JSON, `request_id` context — [logging](docs/tutorial/logging.md) |
 | Migrate from FastAPI? | [FAQ & migration](docs/faq.md) |
 
@@ -257,6 +263,8 @@ darter/               Python API (stdlib + msgspec)
   router.py           hash + trie router
   websocket.py sse.py files.py di.py config.py runtime.py sessions.py
   logs.py openapi.py testing.py
+  auth.py kernel.py pagination.py jobs.py webhooks.py storage.py
+  tenancy.py audit.py flags.py admin.py   (Phase 5 building blocks)
 crates/darter-core/   Rust: server, http1, router, ws, sse, multipart
 crates/darter-py/     PyO3 bridge (abi3): Rust loop calling Python handlers
 docs/                 this documentation site (MkDocs Material)
@@ -280,11 +288,20 @@ docker run -p 8000:8000 -e DARTER_WORKERS=4 my-darter-app
 ## Honest state of v0.1
 
 Alpha. The Rust core, route-id dispatch, workers, static fast path,
-OpenAPI, body validation, logging context and the Phase-4 battle-ready
+OpenAPI, body validation, logging context, the Phase-4 battle-ready
 surface (CORS, security schemes, problem details, readiness, timeouts,
-prefix mounting) are tested and benchmarked above. Not yet: TLS/HTTP2,
-io_uring, durable session backends, request-body streaming over the Rust
-bridge. Sessions are in-memory per worker. The 500K–1M-connection target
+prefix mounting) and the Phase-5 building blocks (auth, kernel
+rate-limit/idempotency/cache, pagination, durable SQLite jobs,
+webhooks, storage, tenancy, audit, flags, admin) are tested; the
+handler-path benchmarks above predate Phase 5. Kernel overhead,
+measured in-process (`benchmarks/kernel_overhead.py`, best of 3,
+100k iterations, same box): rate-limit `try_acquire` 1.78 µs/call
+Rust vs 4.26 µs Python fallback; idempotency replay 0.59 vs 0.98 µs;
+HS256 JWT verify 34.4 µs, full auth middleware pass 37.4 µs. Not yet:
+TLS/HTTP2, io_uring, durable session backends, request-body streaming
+over the Rust bridge, shared-store (cross-worker) rate limiting.
+Sessions and kernel stores are in-memory per worker; jobs are
+single-host SQLite. The 500K–1M-connection target
 is architecture, not a measured claim. Full accounting — shipped vs
 partial vs planned, with evidence: [`docs/status.md`](docs/status.md).
 

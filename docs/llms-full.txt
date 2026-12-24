@@ -807,10 +807,14 @@ Tutorial: docs/tutorial/battle-ready.md. Env-config API is final
   name="X-API-Key", in_="header"|"query"|"cookie", verify=None) /
   darter.bearer(verify=None, bearer_format="JWT") /
   darter.oauth2(authorization_url=, token_url=, scopes=, flows=,
-  verify=None)); per-route @app.get(path, security="bearer"|["oauth2"],
-  security_scopes=[...]). Lands in components.securitySchemes; Swagger
-  Authorize wired. Without verify= documents only; with verify=
-  enforces (401 problem, identity in request.state["auth"]).
+  verify=None)); per-route @app.get(path, security="bearer"|
+  [{"oauth2": ["read"]}]) — route scopes reach verifiers that accept
+  a scopes parameter. Lands in components.securitySchemes; Swagger
+  Authorize wired (PKCE initOAuth + <docs>/oauth2-redirect when an
+  oauth2 scheme/OAuth2Config is registered, Phase 5 below). Without
+  verify= documents only; with verify= enforces (401 problem,
+  identity in request.state["auth"]; HTTPError from verify, e.g.
+  403/503, propagates unflattened).
 - Problem details: default RFC7807 (see Errors). Opt out
   App(problem_details=False).
 - Health/readiness: app.health_route() /healthz static liveness;
@@ -842,6 +846,117 @@ Tutorial: docs/tutorial/battle-ready.md. Env-config API is final
   .headers lower-cased dict. Override DI via app.override +
   app.providers.reset_overrides().
 
+## Phase 5 building blocks
+
+Tutorials: docs/tutorial/auth.md,
+rate-limit-idempotency-cache.md, pagination-jobs-webhooks-storage.md,
+tenancy-audit-flags-admin.md. Main names top-level; full surface in
+submodules. Limits: kernel/API-key/flags/audit state per worker;
+jobs single-host SQLite; S3 put single-part buffered; RS256/ES256
+need darter[auth] (cryptography); admin deny-by-default.
+
+- Auth (darter.auth): OAuth2Config(issuer, audience=None,
+  authorization_url/token_url/jwks_url/refresh_url=None derived from
+  issuer, scopes={}, flows=("authorization_code",
+  "client_credentials"), client_id=None). JWTVerifier(config=None, *,
+  issuer, audience, jwks, jwks_fetcher, hs256_secret, algorithms,
+  leeway=60.0, required_scopes=(), require_sub=True); exactly one key
+  source; await verify(token, scopes=()) -> User (401 invalid, 403
+  missing scope, 503 JWKS unreachable/no cache; JWKS TTL cache,
+  unknown-kid refetch rate-limited, stale-on-error);
+  dependency(*scopes)/middleware(exclude_paths=, required_scopes=).
+  app.add_security_scheme("oauth2", oauth.security_scheme(verifier))
+  + security=[{"oauth2": ["read"]}] enforces route scopes; Swagger
+  /docs gets initOAuth (PKCE S256, clientId) + oauth2RedirectUrl=
+  origin+<docs>/oauth2-redirect, darter serves that page (prefix-
+  aware, excluded from OpenAPI paths); App(oauth=oauth) alternative.
+  Register <origin><docs>/oauth2-redirect with the IdP.
+  ApiKeyStore(max_keys=10000): add/generate/revoke/verify(raw,
+  scopes=()) -> User|None (403 missing scope)/dependency(*scopes,
+  header="X-API-Key")/security_scheme(); hashed at rest, per-worker.
+  SessionAuth(secrets, cookie_name="darter_session", max_age=1209600,
+  secure=True, same_site="lax"): issue(response, user)/require/
+  verify_csrf/dependency(*scopes, csrf=False)/middleware(csrf=True);
+  stateless signed cookies. MultiHeaderAuth([HeaderToken(...)]),
+  require_scopes(*s, state_key="auth"), sign_hs256(claims, secret),
+  pkce_pair(), precheck_jwt(). AuthMiddleware(authenticate,
+  exclude_paths=). HS256 verify ~34us, middleware pass ~37us
+  (benchmarks/kernel_overhead.py, in-process best-of-3).
+- Kernel (darter.kernel + Rust kernel.rs; kernel_backend() ->
+  "rust"|"python"; PER-WORKER stores): TokenBucketRateLimiter(limit,
+  window=60.0, burst=None, refill_per_sec=None, max_keys=10000,
+  shards=16, backend="auto").try_acquire(key, cost=1) -> Decision
+  (allowed, remaining, retry_after, reset_after, limit, capacity);
+  TokenBucketMiddleware(limit, window=60.0, key=None->ip, cost=1,
+  exclude_paths=("/healthz","/readyz"), store=None) outer middleware
+  429 problem + Retry-After; IdempotencyStore(ttl=86400).begin/
+  complete/abort; IdempotencyMiddleware(ttl=86400,
+  header="idempotency-key", methods=POST/PUT/PATCH/DELETE,
+  required=False, in_flight="wait", store_status_below=500) replays
+  stored response for same key+fingerprint; @cache(ttl=60.0, swr=0.0,
+  max_entries=1024, vary=(), statuses=(200,), backend="auto")
+  single-flight. Key extractors ip_key()/header_key(name)/
+  api_key_key()/tenant_key()/user_key()/composite_key(*fns).
+  Overhead: try_acquire 1.78us Rust vs 4.26us Python; idempotency
+  replay 0.59 vs 0.98us; cache hit 3.25 vs 2.69us.
+- Pagination (darter.pagination): page(items, cursor=None, limit=None,
+  key=None, codec=None, secret=None, default_limit=20, max_limit=100)
+  and sqlite_page(conn, table=, order_by=, columns=("*",), where=None,
+  params=(), ...) -> Page(items, limit, next_cursor, prev_cursor,
+  has_next, has_prev).to_dict(); signed keyset cursors via
+  CursorCodec(secret, max_age=None); clamp_limit(); openapi_params().
+- Jobs (darter.jobs): JobQueue(path=":memory:", lease_seconds=30.0,
+  backoff_base=1.0, backoff_max=300.0, jitter=True); enqueue(name,
+  payload=None, delay=0.0, run_at=None, priority=0, max_attempts=3,
+  idempotency_key=None) -> job id str; claim/complete/fail/
+  extend_lease/get/dead_letters/requeue_dead/purge/metrics/close.
+  JobWorker(queue, handlers=None, concurrency=4, poll_interval=0.25,
+  heartbeat=True): @worker.handler("name"), run_once(), run_forever(),
+  stop(). At-least-once (lease expiry re-runs), WAL SQLite,
+  single-host only (not NFS/cross-host).
+- Webhooks (darter.webhooks): WebhookDispatcher(sender=None,
+  retry_schedule=(5,30,120,600,1800), max_attempts=None,
+  timeout=10.0); await deliver(url, event=, payload=, secret=) ->
+  Delivery; enqueue/process_due/run_forever/pending; bounded log+DLQ
+  in memory. sign(secret, body, timestamp)/verify(secret, body,
+  header, tolerance=300.0) receiver-side on RAW body bytes.
+- Storage (darter.storage): LocalStorage(root, max_size=100MiB,
+  allowed_content_types=None, secret=None, base_url="/files");
+  S3Storage(bucket, region="us-east-1", access_key, secret_key,
+  session_token=None, endpoint=None, ...) SigV4 stdlib; await
+  put(key, data, content_type=None)/get/stream/delete/exists/info/
+  list/presign_get(key, expires_in=3600)/presign_put(...). S3 put
+  single-part BUFFERED in memory, no multipart. Errors StorageError/
+  InvalidKey/ObjectNotFound/ObjectTooLarge/UnsupportedContentType.
+- Tenancy (darter.tenancy): TenantMiddleware(tenants=None,
+  strategies=("header",), header="x-tenant-id", base_domain=None,
+  path_prefix="/t/", jwt_claim="tenant_id", jwt_verifier=None,
+  base_config=None, default_tenant=None, on_unknown="reject",
+  on_missing="reject", reject_status=404, exempt_paths=()) outer +
+  inner re-bind; current_tenant()/current_tenant_id()/tenant_config()/
+  require_tenant(allowed=None)/tenant_context(); Tenant(id, config).
+- Audit (darter.audit): AuditLog(sinks=None, fail_closed=False).
+  record(actor=, action=, resource=, outcome="success", tenant_id=,
+  metadata=)/query(...)/metrics(); AuditMiddleware(audit, methods=
+  POST/PUT/PATCH/DELETE, audit_reads=False) outer; sinks MemorySink/
+  JsonlSink(path, max_bytes=)/CallbackSink(fn); redact(value) masks
+  secret-looking keys + Bearer/JWT strings. Per-process state.
+- Flags (darter.flags): Flags(definitions=None,
+  env_prefix="DARTER_FLAG_", source=None, unknown_default=False,
+  max_flags=1000); is_enabled(name, tenant=None, user=None) (tenant
+  defaults to tenancy context), require/guard(name) 404-when-off,
+  kill/unkill/reload/snapshot/metrics; deterministic sha256 rollout,
+  allow/deny lists, env overrides win; per-process definitions.
+- Admin (darter.admin): app.mount_admin(path="/admin", token=None,
+  providers=None) / mount_admin(app, ...)/make_admin_handler(app, *,
+  token, token_env="DARTER_ADMIN_TOKEN", providers, title,
+  allow_unauthenticated=False)/collect_admin_snapshot(app, providers).
+  DENY-BY-DEFAULT: no/wrong token -> 404; Authorization: Bearer or
+  X-Admin-Token header only (never query); read-only, redacted,
+  HTML or ?format=json; per-worker snapshot.
+- request.state["route_path"] = route pattern (e.g. "/users/{id}"),
+  set before outer middleware for HTTP + websockets, both engines.
+
 ## Absences (do not code against these)
 
 OpenAPI 3.1 + Swagger/ReDoc exist (/openapi.json, /docs, /redoc;
@@ -850,12 +965,18 @@ validation exists (dataclass/TypedDict/pydantic/msgspec, 422); no
 response_model. CORS + request-id/gzip/rate-limit middleware,
 lifespan/on_shutdown, CLI, background tasks, static_files +
 {name:path} catch-all, templates, cookie set/delete, api-key/bearer
-auth helpers exist; not ASGI, no user/session/JWT system. No
+auth helpers exist; Phase 5 auth/kernel/pagination/jobs/webhooks/
+storage/tenancy/audit/flags/admin exist (above); not ASGI, no user
+database/password hashing, darter does not run your app's OAuth
+login flow (Swagger Authorize PKCE only), sessions are stateless
+signed cookies not a server store. No
 app.url_for (router.url_for), no APIRouter/Router/Controller grouping
 or includes. No {id:int} converters, optional segments, regex routes.
 Header()/Cookie() injection exists; no form param injection, no
-multi-value query. Rate limit per-worker in-memory only; background
-tasks not durable. No ws
+multi-value query. Rate limit/idempotency/cache per-worker in-memory
+only (shared store= for global); app.spawn/BackgroundTasks not
+durable (darter.jobs is, single-host SQLite); S3 put not multipart.
+No ws
 subprotocol/reject/ping on facade. DI nesting/teardown via Depends
 exists. No config coercion. No durable
 or cross-worker session backend. No in-process TLS/HTTP2 server
@@ -919,10 +1040,13 @@ class and needs real load tool + NIC. 500K-1M connections unproven.
 
 darter/ Python API: app.py, http.py, router.py, websocket.py, sse.py,
 files.py, di.py, config.py, runtime.py, sessions.py, errors.py,
-logs.py, openapi.py, testing.py. Root trust files: SECURITY.md,
+logs.py, openapi.py, testing.py, auth.py, kernel.py, pagination.py,
+jobs.py, webhooks.py, storage.py, tenancy.py, audit.py, flags.py,
+admin.py (Phase 5). Root trust files: SECURITY.md,
 CONTRIBUTING.md, CODE_OF_CONDUCT.md, CHANGELOG.md. crates/darter-core Rust server/http1/router/ws/sse/multipart;
 crates/darter-py PyO3 bridge. tests/ pytest real sockets.
-benchmarks/ harness (run.py/resources.py/soak.py) + README numbers.
+benchmarks/ harness (run.py/resources.py/soak.py/kernel_overhead.py)
++ README numbers.
 examples/chat|crud_sqlite|upload_service (README+smoke_test.py).
 release.yml.to-add (inactive PyPI workflow). docs/ MkDocs
 site, status.md ledger. Invariants: route-id dispatch no double

@@ -38,6 +38,9 @@ dependencies = [
 
 [project.optional-dependencies]
 yaml = ["PyYAML>=6.0"]
+# RS256/ES256 JWT verification (darter.auth); HS256/sessions/API keys
+# are stdlib-only and need no extra.
+auth = ["cryptography>=42"]
 templates = ["jinja2>=3.1"]
 
 [project.urls]

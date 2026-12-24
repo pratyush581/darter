@@ -15,13 +15,17 @@ Enforcement is opt-in per scheme: with a ``verify`` callable the
 credential is extracted (apiKey header/query/cookie, or
 ``Authorization: Bearer ...`` for bearer/oauth2), ``verify`` is called
 with the credential (or ``(credential, request)`` if it takes two
-arguments; sync or async), a falsy return or a raised exception is a
-401 problem-details response, and a truthy return is stored as
+arguments; a ``scopes`` parameter — keyword or third positional —
+receives the route's required scopes from ``security=[{"oauth2":
+["read"]}]``; sync or async), a falsy return or a raised exception is
+a 401 problem-details response, and a truthy return is stored as
 ``request.state["auth"]`` (and ``request.state["auth:<name>"]``).
 Without ``verify`` the scheme is documentation-only: it appears in
 OpenAPI/Swagger but nothing is enforced — enforce in a dependency
 instead if you prefer (a scheme object is itself a Depends factory
-returning the verified identity).
+returning the verified identity). An ``HTTPError`` raised by
+``verify`` (e.g. 403 insufficient scope, 503 auth backend down) is
+re-raised as-is, never flattened to 401.
 """
 
 from __future__ import annotations
@@ -30,7 +34,7 @@ import inspect
 from dataclasses import dataclass, field
 from typing import Any
 
-from .errors import Unauthorized
+from .errors import HTTPError, Unauthorized
 from .http import Request
 
 __all__ = [
@@ -53,6 +57,10 @@ class SecurityScheme:
     flows: dict[str, Any] = field(default_factory=dict)
     description: str | None = None
     verify: Any = None
+    # darter.auth.OAuth2Config when built from one: lets the Swagger
+    # page enable PKCE (initOAuth) without extra app wiring. Not part
+    # of the OpenAPI document.
+    oauth_config: Any = None
 
     def to_openapi(self) -> dict[str, Any]:
         if self.kind == "apiKey":
@@ -87,9 +95,13 @@ class SecurityScheme:
                     f'{self.scheme.capitalize()} realm="darter"'}
         return {}
 
-    async def enforce(self, request: Request, scheme_name: str) -> Any:
+    async def enforce(self, request: Request, scheme_name: str,
+                      scopes: Any = ()) -> Any:
         """Verify the credential; returns the identity (or None when the
-        scheme is documentation-only). Raises 401 on failure."""
+        scheme is documentation-only). Raises 401 on failure; an
+        HTTPError from ``verify`` (403/503/...) propagates unchanged.
+        ``scopes`` are the route's required scopes for this scheme,
+        passed to ``verify`` when it accepts them."""
         if self.verify is None:
             return None
         credential = self.extract(request)
@@ -97,13 +109,11 @@ class SecurityScheme:
             raise Unauthorized("missing credentials",
                                headers=self._challenge())
         try:
-            if _takes_two_args(self.verify):
-                result = self.verify(credential, request)
-            else:
-                result = self.verify(credential)
+            result = _call_verify(self.verify, credential, request,
+                                  list(scopes or ()))
             if inspect.isawaitable(result):
                 result = await result
-        except Unauthorized:
+        except HTTPError:
             raise
         except Exception as exc:  # noqa: BLE001 - verify boundary
             raise Unauthorized("invalid credentials",
@@ -123,14 +133,38 @@ class SecurityScheme:
         return await self.enforce(request, "dependency")
 
 
-def _takes_two_args(fn: Any) -> bool:
+def _call_verify(fn: Any, credential: str, request: Request,
+                 scopes: list[str]) -> Any:
+    """Call a verify callable with as much as it accepts:
+    ``fn(credential)``, ``fn(credential, request)``, plus the route's
+    required scopes as a ``scopes=`` keyword or third positional when
+    the signature asks for them. A ``**kwargs``-only callable gets
+    just the credential (scopes would be a surprise)."""
     try:
-        params = [p for p in inspect.signature(fn).parameters.values()
-                  if p.kind in (inspect.Parameter.POSITIONAL_ONLY,
-                                inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+        params = list(inspect.signature(fn).parameters.values())
     except (TypeError, ValueError):
-        return False
-    return len(params) >= 2
+        return fn(credential)
+    positional = [p for p in params if p.kind in (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    # A parameter named "scopes" (wherever it sits) gets the scopes;
+    # the request goes to a second positional only when that slot is
+    # not the scopes parameter: verify(token, scopes=()) must not
+    # receive the request as its scopes.
+    scopes_param = next(
+        (p for p in params if p.name == "scopes" and p.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY)), None)
+    takes_request = len(positional) >= 2 and positional[1].name != "scopes"
+    if scopes_param is not None:
+        if takes_request:
+            return fn(credential, request, scopes=scopes)
+        return fn(credential, scopes=scopes)
+    if len(positional) >= 3:
+        return fn(credential, request, scopes)
+    if takes_request:
+        return fn(credential, request)
+    return fn(credential)
 
 
 def api_key(name: str = "X-API-Key", in_: str = "header", *,
@@ -154,7 +188,8 @@ def oauth2(*, authorization_url: str | None = None,
            scopes: dict[str, str] | None = None,
            flows: dict[str, Any] | None = None,
            verify: Any = None,
-           description: str | None = None) -> SecurityScheme:
+           description: str | None = None,
+           oauth_config: Any = None) -> SecurityScheme:
     """OAuth2 scheme. The bearer token is what ``verify`` receives;
     darter does not run the OAuth dance itself. With no explicit
     ``flows``, an authorization-code flow is built from the URLs."""
@@ -166,7 +201,8 @@ def oauth2(*, authorization_url: str | None = None,
             flow["tokenUrl"] = token_url
         flows = {"authorizationCode": flow}
     return SecurityScheme(kind="oauth2", scheme="bearer", flows=flows,
-                          verify=verify, description=description)
+                          verify=verify, description=description,
+                          oauth_config=oauth_config)
 
 
 def normalize_security(spec: Any) -> list[tuple[str, list[str]]]:
