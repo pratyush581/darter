@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "darter"
-version = "0.1.0"
+version = "0.1.1"
 description = "A small, fast, dead-easy async web framework for Python: HTTP, websockets, SSE, uploads, DI, config, with a Rust core."
 readme = { file = "../../README.md", content-type = "text/markdown" }
 requires-python = ">=3.10"

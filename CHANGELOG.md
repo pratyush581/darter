@@ -6,7 +6,13 @@ Darter follows [Semantic Versioning](https://semver.org); while `0.x`,
 minor releases may break APIs — breaking changes are marked
 **Breaking** below with migration notes.
 
-## [Unreleased] — Phase 5: production building blocks
+## [0.1.1] — 2026-12-24
+
+Logo/README polish (absolute image URLs for PyPI), real screenshots,
+CI fixes for Python 3.10/3.13, macOS release runner fix. Includes
+Phase 5 production building blocks below.
+
+### Added
 
 ### Added
 
