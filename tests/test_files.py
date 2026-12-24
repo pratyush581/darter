@@ -69,9 +69,9 @@ async def test_upload_with_size_and_type_control():
     async with TestClient(app) as client:
         # wrong type -> 415
         body = (
-            "--B\r\ncontent-disposition: form-data; name=\"f\"; filename=\"x.exe\"\r\n"
-            "content-type: application/x-msdownload\r\n\r\nMZ\r\n--B--\r\n"
-        ).encode()
+            b"--B\r\ncontent-disposition: form-data; name=\"f\"; filename=\"x.exe\"\r\n"
+            b"content-type: application/x-msdownload\r\n\r\nMZ\r\n--B--\r\n"
+        )
         response = await client.request(
             "POST", "/upload",
             headers={"content-type": "multipart/form-data; boundary=B"}, body=body)
@@ -79,9 +79,9 @@ async def test_upload_with_size_and_type_control():
 
         # right type -> 200
         body = (
-            "--B\r\ncontent-disposition: form-data; name=\"f\"; filename=\"x.png\"\r\n"
-            "content-type: image/png\r\n\r\nPNGDATA\r\n--B--\r\n"
-        ).encode()
+            b"--B\r\ncontent-disposition: form-data; name=\"f\"; filename=\"x.png\"\r\n"
+            b"content-type: image/png\r\n\r\nPNGDATA\r\n--B--\r\n"
+        )
         response = await client.request(
             "POST", "/upload",
             headers={"content-type": "multipart/form-data; boundary=B"}, body=body)

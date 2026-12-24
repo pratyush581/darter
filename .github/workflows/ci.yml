@@ -5,10 +5,15 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   rust:
     name: Rust core (cargo test + clippy)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -21,15 +26,20 @@ jobs:
   build-wheels:
     name: Build darter._core wheel
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install maturin
-        run: pip install maturin
-      - name: Build (maturin develop path)
-        run: maturin build --out dist -m crates/darter-py/Cargo.toml
+      - name: Install maturin (pinned)
+        run: pip install "maturin>=1.7,<2"
+      - name: Build wheel
+        run: maturin build --release --out dist -m crates/darter-py/Cargo.toml
+      - name: Smoke-test wheel (install + import + rust core present)
+        run: |
+          pip install dist/*.whl
+          python -c "import darter; app = darter.App(); assert app.has_rust_core(), 'rust core missing from wheel'; print('wheel smoke ok, rust core present')"
       - uses: actions/upload-artifact@v4
         with:
           name: wheel
@@ -38,7 +48,9 @@ jobs:
   python:
     name: Python (pytest + ruff + mypy)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
@@ -46,7 +58,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
       - run: pip install -e '.[yaml,dev]'
-      - run: pytest -q
-      - run: ruff check darter tests
-      - run: mypy darter
+      - run: pytest -q --timeout=60
+      # Lint/type-check once, not per matrix version.
+      - if: matrix.python-version == '3.12'
+        run: ruff check darter tests
+      - if: matrix.python-version == '3.12'
+        run: mypy darter

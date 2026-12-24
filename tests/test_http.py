@@ -2,7 +2,7 @@ import asyncio
 import json
 
 import darter
-from darter import HTTPError, Response, DI
+from darter import DI, HTTPError, Response
 from tests.conftest import TestClient
 
 
@@ -158,7 +158,7 @@ async def test_dependency_injection():
         return {"calls": db.calls}
 
     @app.get("/lazy")
-    async def lazy_db(db=DI(Database, lazy=True)):
+    async def lazy_db(db=DI(Database, lazy=True)):  # noqa: B008 - DI marker is the API
         value = await db
         return {"calls": value.calls}
     @app.get("/override")
@@ -173,7 +173,9 @@ async def test_dependency_injection():
         assert first.json() == {"calls": 1}
         assert second.json() == {"calls": 2}  # app scope: same instance
         response = await client.request("GET", "/lazy")
-        assert response.json() == {"calls": 1}
+        # The override inherits the provider's app scope, so lazy
+        # resolution sees the same shared fake /db already incremented.
+        assert response.json() == {"calls": 2}
         response = await client.request("GET", "/override")
         assert response.json()["tag"] == "fake"
 

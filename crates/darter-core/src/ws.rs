@@ -123,9 +123,11 @@ mod sha1_compat {
                 self.buffer.push(0);
             }
             self.buffer.extend_from_slice(&bit_length.to_be_bytes());
-            for chunk in self.buffer.chunks_exact(64) {
-                let block: [u8; 64] = chunk.try_into().unwrap();
+            let mut offset = 0;
+            while offset < self.buffer.len() {
+                let block: [u8; 64] = self.buffer[offset..offset + 64].try_into().unwrap();
                 self.process(&block);
+                offset += 64;
             }
             let mut out = [0u8; 20];
             for (i, word) in self.state.iter().enumerate() {
@@ -181,6 +183,11 @@ pub enum WsState {
 pub struct WebSocket<R, W> {
     reader: R,
     writer: W,
+    /// Bytes already read from the socket before the upgrade (frames that
+    /// arrived in the same segment as the HTTP head), consumed before any
+    /// further socket reads.
+    pending: Vec<u8>,
+    pending_pos: usize,
     pub state: WsState,
     pub close_code: Option<u16>,
     pub max_message: usize,
@@ -192,10 +199,18 @@ pub struct WebSocket<R, W> {
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> WebSocket<R, W> {
     pub fn new(reader: R, writer: W) -> Self {
+        Self::with_pending(reader, writer, Vec::new())
+    }
+
+    /// Like `new`, but `pending` holds bytes already read past the upgrade
+    /// head; they are consumed before reading from `reader` again.
+    pub fn with_pending(reader: R, writer: W, pending: Vec<u8>) -> Self {
         let (readable_tx, readable_rx) = tokio::sync::watch::channel(true);
         WebSocket {
             reader,
             writer,
+            pending,
+            pending_pos: 0,
             state: WsState::Closed,
             close_code: None,
             max_message: 16 * 1024 * 1024,
@@ -211,7 +226,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> WebSocket<R, W> {
             .ok_or(WsError::Protocol("missing Sec-WebSocket-Key"))?;
         let accept = accept_key(key);
         let mut response = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-accept: {accept}\r\n\r\n"
+            "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-accept: {accept}\r\n"
         );
         // echo a chosen subprotocol if offered
         if let Some((_, protocols)) = request
@@ -226,6 +241,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> WebSocket<R, W> {
                 }
             }
         }
+        response.push_str("\r\n");
         self.writer.write_all(response.as_bytes()).await?;
         self.writer.flush().await?;
         self.state = WsState::Open;
@@ -317,7 +333,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> WebSocket<R, W> {
                     self.close_code = Some(code);
                     return Ok(Message::Close(code, reason));
                 }
-                other => {
+                _ => {
                     self.close(PROTOCOL_ERROR, "unknown opcode").await?;
                     return Err(WsError::Protocol("unknown opcode"));
                 }
@@ -368,7 +384,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> WebSocket<R, W> {
 
     async fn read_frame(&mut self) -> Result<(bool, u8, Vec<u8>), WsError> {
         let mut head = [0u8; 2];
-        self.reader.read_exact(&mut head).await?;
+        self.read_exact_buf(&mut head).await?;
         let fin = head[0] & 0x80 != 0;
         let rsv = head[0] & 0x70;
         if rsv != 0 {
@@ -379,11 +395,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> WebSocket<R, W> {
         let mut length = (head[1] & 0x7F) as usize;
         if length == 126 {
             let mut buf = [0u8; 2];
-            self.reader.read_exact(&mut buf).await?;
+            self.read_exact_buf(&mut buf).await?;
             length = u16::from_be_bytes(buf) as usize;
         } else if length == 127 {
             let mut buf = [0u8; 8];
-            self.reader.read_exact(&mut buf).await?;
+            self.read_exact_buf(&mut buf).await?;
             length = u64::from_be_bytes(buf) as usize;
         }
         if length > self.max_message {
@@ -391,11 +407,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> WebSocket<R, W> {
         }
         let mut mask = [0u8; 4];
         if masked {
-            self.reader.read_exact(&mut mask).await?;
+            self.read_exact_buf(&mut mask).await?;
         }
         let mut payload = vec![0u8; length];
         if length > 0 {
-            self.reader.read_exact(&mut payload).await?;
+            self.read_exact_buf(&mut payload).await?;
         }
         if masked {
             for i in 0..payload.len() {
@@ -403,6 +419,25 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> WebSocket<R, W> {
             }
         }
         Ok((fin, opcode, payload))
+    }
+
+    /// Fills `out` exactly, draining any pending pre-upgrade bytes first.
+    async fn read_exact_buf(&mut self, out: &mut [u8]) -> io::Result<()> {
+        let mut filled = 0;
+        if self.pending_pos < self.pending.len() && !out.is_empty() {
+            let n = (self.pending.len() - self.pending_pos).min(out.len());
+            out[..n].copy_from_slice(&self.pending[self.pending_pos..self.pending_pos + n]);
+            self.pending_pos += n;
+            filled = n;
+            if self.pending_pos == self.pending.len() {
+                self.pending.clear();
+                self.pending_pos = 0;
+            }
+        }
+        if filled < out.len() {
+            self.reader.read_exact(&mut out[filled..]).await?;
+        }
+        Ok(())
     }
 }
 

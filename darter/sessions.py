@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any
 
 __all__ = ["SessionEvent", "SessionStore"]
 
@@ -35,7 +35,7 @@ class SessionStore:
     in-memory store is correct within one worker and honest about it.
     """
 
-    def __init__(self, persist: Optional[Any] = None) -> None:
+    def __init__(self, persist: Any | None = None) -> None:
         self._sessions: dict[str, list[SessionEvent]] = {}
         self._next_seq: dict[str, int] = {}
         self.persist = persist

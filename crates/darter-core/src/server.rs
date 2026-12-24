@@ -84,7 +84,10 @@ async fn handle_connection(
     limits: HeadLimits,
 ) -> io::Result<()> {
     stream.set_nodelay(true).ok();
-    let (mut reader, mut writer) = stream.into_split();
+    let (reader, mut writer) = stream.into_split();
+    // One buffered reader for the connection's life: leftover bytes from a
+    // head read feed the body / next pipelined request / websocket upgrade.
+    let mut reader = http1::ConnReader::new(reader);
     let mut first = true;
     loop {
         let t = if first { config.header_timeout } else { config.idle_timeout };
@@ -108,7 +111,7 @@ async fn handle_connection(
 
         match router.resolve(&head.method, decoded_path.clone()) {
             Resolution::NotFound => {
-                let mut response = Response::new(404).json("{\"error\":\"Not Found\"}".into());
+                let mut response = Response::new(404).json("{\"error\":\"Not Found\"}");
                 http1::write_response(&mut writer, &mut response, false, head_only).await?;
                 return Ok(());
             }
@@ -121,7 +124,7 @@ async fn handle_connection(
                 } else {
                     let mut response = Response::new(405)
                         .with_header("allow", &allow)
-                        .json("{\"error\":\"Method Not Allowed\"}".into());
+                        .json("{\"error\":\"Method Not Allowed\"}");
                     http1::write_response(&mut writer, &mut response, false, head_only).await?;
                     return Ok(());
                 }
@@ -129,15 +132,15 @@ async fn handle_connection(
             Resolution::MatchWs(ws_handler, params) => {
                 if !ws::is_upgrade(&head.headers) {
                     let mut response =
-                        Response::new(400).json("{\"error\":\"expected websocket upgrade\"}".into());
+                        Response::new(400).json("{\"error\":\"expected websocket upgrade\"}");
                     http1::write_response(&mut writer, &mut response, false, false).await?;
                     return Ok(());
                 }
                 let request = build_request(head, decoded_path, raw_query, query, Vec::new(), params);
-                let ws = WebSocket::new(reader, writer);
-                match ws.accept(&request).await {
-                    Ok(ws) => ws_handler(request, ws).await,
-                    Err(_) => {}
+                let (reader, pending) = reader.into_parts();
+                let ws = WebSocket::with_pending(reader, writer, pending);
+                if let Ok(ws) = ws.accept(&request).await {
+                    ws_handler(request, ws).await;
                 }
                 return Ok(());
             }
@@ -162,6 +165,7 @@ async fn handle_connection(
                     Ok(Ok(body)) => body,
                 };
                 let request = build_request(head, decoded_path, raw_query, query, body, params);
+                let mut response = handler(request).await;
                 let close_after = matches!(&response.body, crate::types::Body::Stream(_))
                     && !head_only
                     && !matches!(response.status, 100..=199 | 204 | 304);

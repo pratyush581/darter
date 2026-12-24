@@ -8,9 +8,11 @@ exactly where the client left off.
 
 from __future__ import annotations
 
+import asyncio
 import json
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Union
+from typing import Any
 
 from .http import Request, Response
 
@@ -51,7 +53,7 @@ def _format(item: Any) -> str:
 
 
 def sse_response(
-    request: Request,
+    request: Request | None,
     source: AsyncIterator[Any],
     *,
     retry: int | None = None,
@@ -62,8 +64,6 @@ def sse_response(
     retry: reconnect hint sent to the client (ms).
     keepalive: seconds between ':' comment pings (None disables).
     """
-    import asyncio
-
     async def stream() -> AsyncIterator[bytes]:
         if retry is not None:
             yield SSEEvent(retry=retry).format().encode()
@@ -72,7 +72,11 @@ def sse_response(
                 yield _format(item).encode()
         else:
             gen = source.__aiter__()
-            pending = asyncio.create_task(gen.__anext__())
+
+            async def next_item() -> Any:
+                return await gen.__anext__()
+
+            pending: asyncio.Task[Any] = asyncio.create_task(next_item())
             try:
                 while True:
                     done, _ = await asyncio.wait((pending,), timeout=keepalive)
@@ -84,7 +88,7 @@ def sse_response(
                     except StopAsyncIteration:
                         break
                     yield _format(item).encode()
-                    pending = asyncio.create_task(gen.__anext__())
+                    pending = asyncio.create_task(next_item())
             finally:
                 if not pending.done():
                     pending.cancel()
@@ -93,10 +97,10 @@ def sse_response(
     response = Response.stream(stream(), content_type="text/event-stream")
     response.headers.append(("cache-control", "no-cache"))
     response.headers.append(("x-accel-buffering", "no"))
-    last_id = request.last_event_id()
+    last_id = request.last_event_id() if request is not None else None
     if last_id is not None:
         response.headers.append(("x-last-event-id-seen", last_id))
     return response
 
 
-SSEValue = Union[SSEEvent, str, dict]
+SSEValue = SSEEvent | str | dict

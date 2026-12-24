@@ -7,8 +7,9 @@ Route syntax: literal segments plus `{name}` captures, e.g.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any
 
 from .errors import BadRequest
 
@@ -35,14 +36,19 @@ class Route:
     handler: Callable[..., Any]
     websocket: bool = False
     stream_body: bool = False
-    max_size: Optional[int] = None              # upload size cap, bytes
-    allowed_types: Optional[list[str]] = None   # upload type allowlist
-    name: Optional[str] = None
+    max_size: int | None = None              # upload size cap, bytes
+    allowed_types: list[str] | None = None   # upload type allowlist
+    name: str | None = None
     params: list[str] = field(default_factory=list)
     segments: list[Any] = field(default_factory=list)
+    # Handler call plan, built once at registration by App (see app.py);
+    # opaque here so the router does not depend on the app/DI layer.
+    call_plan: Any = field(default=None, repr=False, compare=False)
 
-    def matches(self, path: str) -> Optional[dict[str, str]]:
-        parts = path.split("/") if path.startswith("/") else ["", path]
+    def matches(self, path: str,
+                parts: list[str] | None = None) -> dict[str, str] | None:
+        if parts is None:
+            parts = path.split("/") if path.startswith("/") else ["", path]
         expected = self.segments
         if len(parts) != len(expected):
             return None
@@ -66,8 +72,8 @@ class Router:
     # -- registration ------------------------------------------------------
     def add(self, path: str, method: str, handler: Callable[..., Any], *,
             websocket: bool = False, stream_body: bool = False,
-            max_size: Optional[int] = None, allowed_types: Optional[list[str]] = None,
-            name: Optional[str] = None) -> Route:
+            max_size: int | None = None, allowed_types: list[str] | None = None,
+            name: str | None = None) -> Route:
         method = method.upper()
         if not _TOKEN.match(method):
             raise ValueError(f"invalid HTTP method: {method!r}")
@@ -89,23 +95,27 @@ class Router:
         raise KeyError(f"no route named {name!r}")
 
     # -- resolution --------------------------------------------------------
-    def resolve(self, method: str, path: str) -> tuple[Optional[Route],
-                                                       Optional[dict[str, str]],
+    def resolve(self, method: str, path: str) -> tuple[Route | None,
+                                                       dict[str, str] | None,
                                                        list[str]]:
-        """Return (route, captured_params, allowed_methods). HEAD falls back to GET."""
+        """Return (route, captured_params, allowed_methods). HEAD falls back to GET.
+
+        A handler registered for OPTIONS resolves like any other method;
+        callers synthesize an automatic OPTIONS response only when this
+        returns no route (but some allowed methods).
+        """
         wanted = method.upper()
-        head_fallback: Optional[tuple[Route, dict[str, str]]] = None
+        parts = path.split("/") if path.startswith("/") else ["", path]
+        head_fallback: tuple[Route, dict[str, str]] | None = None
         allowed: list[str] = []
         seen: set[str] = set()
         for route in self.routes:
-            params = route.matches(path)
+            params = route.matches(path, parts)
             if params is None:
                 continue
             if route.method not in seen:
                 seen.add(route.method)
                 allowed.append(route.method)
-            if wanted == "OPTIONS":
-                continue
             if route.method == wanted:
                 return route, params, allowed
             if wanted == "HEAD" and route.method == "GET" and head_fallback is None:
@@ -129,8 +139,25 @@ def _compile_path(path: str) -> list[Any]:
     return segments
 
 
+_STRING_TYPES: dict[str, Any] = {
+    "str": str, "int": int, "float": float, "bool": bool, "Any": Any,
+}
+
+
 def convert_param(value: str, annotation: Any) -> Any:
-    """Coerce a captured path segment per the handler's type hint."""
+    """Coerce a captured path segment per the handler's type hint.
+
+    Annotations may still be strings (``from __future__ import annotations``
+    in user code, unresolvable by get_type_hints) or ``Optional[int]``-style
+    unions; both are unwrapped here.
+    """
+    if isinstance(annotation, str):
+        annotation = _STRING_TYPES.get(annotation.strip().strip("'\""), annotation)
+    else:
+        # Optional[X] / X | None -> X (single non-None arm only)
+        args = [a for a in getattr(annotation, "__args__", ()) if a is not type(None)]
+        if len(args) == 1 and len(getattr(annotation, "__args__", ())) > 1:
+            return convert_param(value, args[0])
     if annotation in (str, Any, type(None), None):
         return value
     try:

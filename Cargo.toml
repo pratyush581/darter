@@ -9,3 +9,15 @@ license = "MIT"
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+
+# Release only: `cargo test` (dev/test profile) is unaffected. Note that
+# panic = "abort" also applies to the darter-py cdylib wheel: a Rust panic
+# then aborts the host Python process instead of unwinding into a
+# PanicException / dying tokio task. Drop that one line if that tradeoff is
+# not wanted. target-cpu=native is deliberately not set (wheel portability);
+# self-built deployments can pass RUSTFLAGS="-C target-cpu=native".
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

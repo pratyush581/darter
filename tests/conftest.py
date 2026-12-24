@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import os
 import struct
-from typing import Any, Optional
+from typing import Any
+
+import darter
 
 
 class Response:
@@ -24,26 +27,43 @@ class Response:
 
 
 class TestClient:
-    def __init__(self, app: "darter.App") -> None:
-        self.app = app
-        self.port: Optional[int] = None
-        self._server: Any = None
+    __test__ = False  # not a pytest test class
 
-    async def __aenter__(self) -> "TestClient":
+    def __init__(self, app: darter.App) -> None:
+        self.app = app
+        self.port: int | None = None
+        self._server: Any = None
+        self._websockets: list[TestWs] = []
+
+    # typing.Self needs 3.11+; the package supports 3.10.
+    async def __aenter__(self) -> TestClient:  # noqa: PYI034
         self._server = await self.app.serve("127.0.0.1", 0)
         self.port = self._server.sockets[0].getsockname()[1]
         return self
 
-    async def __aexit__(self, *exc: Any) -> None:
+    async def __aexit__(self, *exc: object) -> None:
+        # Force-close anything a test left open: wait_closed() otherwise
+        # waits forever for a websocket handler blocked in receive().
+        # Tests should still close their sockets; this is the backstop
+        # that keeps a forgotten close from hanging the whole suite.
+        for ws in self._websockets:
+            ws.writer.close()
+        http_server = getattr(self.app, "_server", None)
+        if http_server is not None:
+            http_server.close_connections()
+        scheduler = getattr(self.app, "scheduler", None)
+        if scheduler is not None:
+            await scheduler.stop()
         self._server.close()
-        await self._server.wait_closed()
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._server.wait_closed(), timeout=5)
 
     async def request(
         self,
         method: str,
         path: str,
         *,
-        headers: Optional[dict[str, str]] = None,
+        headers: dict[str, str] | None = None,
         body: bytes | str = b"",
         json_body: Any = None,
     ) -> Response:
@@ -62,11 +82,16 @@ class TestClient:
         payload = ("\r\n".join(lines) + "\r\n\r\n").encode() + body
         writer.write(payload)
         await writer.drain()
-        raw = await reader.read(-1)
-        writer.close()
+        try:
+            # Fail fast instead of hanging the suite on a stuck server.
+            raw = await asyncio.wait_for(reader.read(-1), timeout=10)
+        finally:
+            writer.close()
+            with contextlib.suppress(ConnectionError, TimeoutError):
+                await asyncio.wait_for(writer.wait_closed(), timeout=5)
         return _parse_response(raw)
 
-    async def websocket(self, path: str) -> "TestWs":
+    async def websocket(self, path: str) -> TestWs:
         reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
         key = base64.b64encode(os.urandom(12)).decode()
         request = (
@@ -77,12 +102,19 @@ class TestClient:
         writer.write(request.encode())
         await writer.drain()
         head = bytearray()
-        while not bytes(head).endswith(b"\r\n\r\n"):
-            head.extend(await reader.readexactly(1))
+
+        async def read_head() -> None:
+            while not bytes(head).endswith(b"\r\n\r\n"):
+                head.extend(await reader.readexactly(1))
+
+        await asyncio.wait_for(read_head(), timeout=10)
         head_text = bytes(head).decode()
         if "101" not in head_text.split("\r\n")[0]:
+            writer.close()
             raise RuntimeError(f"handshake failed: {head_text}")
-        return TestWs(reader, writer)
+        ws = TestWs(reader, writer)
+        self._websockets.append(ws)
+        return ws
 
 
 def _parse_response(raw: bytes) -> Response:
@@ -161,5 +193,9 @@ class TestWs:
         return payload.decode()
 
     async def close(self) -> None:
-        await self.send_close()
-        self.writer.close()
+        if not self.writer.is_closing():
+            with contextlib.suppress(ConnectionError, RuntimeError):
+                await self.send_close()
+            self.writer.close()
+        with contextlib.suppress(ConnectionError, TimeoutError):
+            await asyncio.wait_for(self.writer.wait_closed(), timeout=5)

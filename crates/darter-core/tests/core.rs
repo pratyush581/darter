@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::io::Result;
 use std::sync::Arc;
 
@@ -10,22 +9,9 @@ use darter_core::http1::HeadLimits;
 use darter_core::multipart::parse_multipart;
 use darter_core::router::{Resolution, Router};
 use darter_core::sse::SseEvent;
-use darter_core::types::{Request, Response};
+use darter_core::types::Response;
 use darter_core::ws::Message;
 use darter_core::{serve, ServerConfig};
-
-fn request(method: &str, path: &str, body: &[u8]) -> Request {
-    Request {
-        method: method.into(),
-        path: path.into(),
-        raw_query: String::new(),
-        query: HashMap::new(),
-        headers: Vec::new(),
-        params: Vec::new(),
-        body: body.to_vec(),
-        version: (1, 1),
-    }
-}
 
 #[test]
 fn router_matches_params_and_methods() {
@@ -182,9 +168,10 @@ async fn server_end_to_end() -> Result<()> {
     // read echo response
     let mut resp = vec![0u8; 64];
     let n = sock.read(&mut resp).await?;
-    // 81 04 e-c-h-o... (server frames are unmasked)
-    assert_eq!(&resp[..2], &[0x81, 0x05]);
-    assert_eq!(&resp[2..2 + 5], b"echo:");
+    assert!(n >= 12, "short ws echo: {n} bytes");
+    // server frames are unmasked; payload is "echo: ping" (10 bytes)
+    assert_eq!(&resp[..2], &[0x81, 0x0a]);
+    assert_eq!(&resp[2..12], b"echo: ping");
 
     Ok(())
 }
@@ -192,15 +179,211 @@ async fn server_end_to_end() -> Result<()> {
 #[test]
 fn parse_request_head() {
     let raw = b"GET /a?b=c HTTP/1.1\r\nhost: example\r\n\r\n";
-    let mut cursor = &raw[..];
+    let mut reader = http1::ConnReader::new(&raw[..]);
     let head = tokio::runtime::Runtime::new()
         .unwrap()
-        .block_on(async { http1::read_head(&mut cursor, &http1::HeadLimits::default()).await });
+        .block_on(async { http1::read_head(&mut reader, &HeadLimits::default()).await });
     let head = head.unwrap().unwrap();
     assert_eq!(head.method, "GET");
     assert_eq!(head.target, "/a?b=c");
     assert_eq!(head.headers[0].0.to_ascii_lowercase(), "host");
-    let _ = cursor;
+    let (_, leftover) = reader.into_parts();
+    assert!(leftover.is_empty());
+}
+
+#[tokio::test]
+async fn buffered_reader_keeps_leftover_bytes() {
+    // Head + chunked body (with trailer) + next pipelined head, all in one
+    // buffer: nothing past the first head may be lost.
+    let raw = b"POST /echo HTTP/1.1\r\nhost: x\r\ntransfer-encoding: chunked\r\n\r\n\
+5\r\nhello\r\n0\r\nx-trailer: y\r\n\r\n\
+GET /next HTTP/1.1\r\nhost: x\r\n\r\n";
+    let mut reader = http1::ConnReader::new(&raw[..]);
+    let limits = HeadLimits::default();
+    let head = http1::read_head(&mut reader, &limits).await.unwrap().unwrap();
+    assert_eq!(head.method, "POST");
+    let body = http1::read_body(&mut reader, &head, &limits).await.unwrap();
+    assert_eq!(body, b"hello");
+    let head = http1::read_head(&mut reader, &limits).await.unwrap().unwrap();
+    assert_eq!(head.target, "/next");
+    // Clean EOF after the last head.
+    assert!(http1::read_head(&mut reader, &limits).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn buffered_reader_large_body_and_pipelined_head() {
+    // Body larger than the read chunk exercises the direct-read path; the
+    // pipelined head after it must still be intact.
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"POST /echo HTTP/1.1\r\nhost: x\r\ncontent-length: 20000\r\n\r\n");
+    raw.extend_from_slice(&[b'x'; 20000]);
+    raw.extend_from_slice(b"GET /after HTTP/1.1\r\nhost: x\r\n\r\n");
+    let mut reader = http1::ConnReader::new(&raw[..]);
+    let limits = HeadLimits::default();
+    let head = http1::read_head(&mut reader, &limits).await.unwrap().unwrap();
+    let body = http1::read_body(&mut reader, &head, &limits).await.unwrap();
+    assert_eq!(body, vec![b'x'; 20000]);
+    let head = http1::read_head(&mut reader, &limits).await.unwrap().unwrap();
+    assert_eq!(head.target, "/after");
+}
+
+#[tokio::test]
+async fn buffered_reader_head_split_across_reads() {
+    let (mut writer, reader) = tokio::io::duplex(64);
+    tokio::spawn(async move {
+        for piece in [&b"GET /a HTTP/1.1\r"[..], b"\nhost: x\r", b"\n\r\n"] {
+            writer.write_all(piece).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+    });
+    let mut reader = http1::ConnReader::new(reader);
+    let head = http1::read_head(&mut reader, &HeadLimits::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(head.target, "/a");
+    assert_eq!(head.headers.len(), 1);
+}
+
+#[tokio::test]
+async fn buffered_pipelining_end_to_end() -> Result<()> {
+    let mut router = Router::new();
+    router.add("GET", "/hello/{name}", |req| async move {
+        let name = req
+            .params
+            .iter()
+            .find(|(k, _)| k == "name")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        Response::new(200).text(format!("hi {name}"))
+    });
+    router.add("POST", "/echo", |req| async move {
+        Response::new(200).with_bytes("application/octet-stream", req.body)
+    });
+    router.add_ws("/ws", |mut _req, mut ws| async move {
+        while let Ok(message) = ws.recv().await {
+            match message {
+                Message::Text(text) => {
+                    if ws.send_text(&format!("echo: {text}")).await.is_err() {
+                        break;
+                    }
+                }
+                Message::Close(..) => break,
+                _ => {}
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    tokio::spawn(serve(
+        listener,
+        Arc::new(router),
+        ServerConfig { idle_timeout: std::time::Duration::from_secs(5), ..Default::default() },
+    ));
+
+    // Two pipelined requests in a single write.
+    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    sock.write_all(
+        b"GET /hello/one HTTP/1.1\r\nhost: x\r\n\r\n\
+GET /hello/two HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n",
+    )
+    .await?;
+    let mut buf = Vec::new();
+    sock.read_to_end(&mut buf).await?;
+    let text = String::from_utf8_lossy(&buf);
+    let one = text.find("hi one").expect(&text);
+    let two = text.find("hi two").expect(&text);
+    assert!(one < two, "{text}");
+
+    // Content-Length body + pipelined request in a single write.
+    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    sock.write_all(
+        b"POST /echo HTTP/1.1\r\nhost: x\r\ncontent-length: 5\r\n\r\nhello\
+GET /hello/after HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n",
+    )
+    .await?;
+    let mut buf = Vec::new();
+    sock.read_to_end(&mut buf).await?;
+    let text = String::from_utf8_lossy(&buf);
+    assert!(text.contains("hello"), "{text}");
+    assert!(text.ends_with("hi after"), "{text}");
+
+    // Chunked body + pipelined request in a single write.
+    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    sock.write_all(
+        b"POST /echo HTTP/1.1\r\nhost: x\r\ntransfer-encoding: chunked\r\n\r\n\
+5\r\nhello\r\n0\r\n\r\n\
+GET /hello/chunked HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n",
+    )
+    .await?;
+    let mut buf = Vec::new();
+    sock.read_to_end(&mut buf).await?;
+    let text = String::from_utf8_lossy(&buf);
+    assert!(text.contains("hello"), "{text}");
+    assert!(text.ends_with("hi chunked"), "{text}");
+
+    // 100-continue: head first, body after the interim response.
+    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    sock.write_all(
+        b"POST /echo HTTP/1.1\r\nhost: x\r\ncontent-length: 5\r\nexpect: 100-continue\r\nconnection: close\r\n\r\n",
+    )
+    .await?;
+    let mut interim = [0u8; 25];
+    sock.read_exact(&mut interim).await?;
+    assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+    sock.write_all(b"hello").await?;
+    let mut buf = Vec::new();
+    sock.read_to_end(&mut buf).await?;
+    assert!(String::from_utf8_lossy(&buf).ends_with("hello"));
+
+    // 100-continue with the body already sent alongside the head.
+    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    sock.write_all(
+        b"POST /echo HTTP/1.1\r\nhost: x\r\ncontent-length: 5\r\nexpect: 100-continue\r\nconnection: close\r\n\r\nhello",
+    )
+    .await?;
+    let mut buf = Vec::new();
+    sock.read_to_end(&mut buf).await?;
+    let text = String::from_utf8_lossy(&buf);
+    assert!(text.starts_with("HTTP/1.1 100 Continue"), "{text}");
+    assert!(text.ends_with("hello"), "{text}");
+
+    // Large body + pipelined request in a single write.
+    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    let mut payload =
+        b"POST /echo HTTP/1.1\r\nhost: x\r\ncontent-length: 65536\r\n\r\n".to_vec();
+    payload.extend_from_slice(&[b'x'; 65536]);
+    payload.extend_from_slice(
+        b"GET /hello/large HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n",
+    );
+    sock.write_all(&payload).await?;
+    let mut buf = Vec::new();
+    sock.read_to_end(&mut buf).await?;
+    let text = String::from_utf8_lossy(&buf);
+    assert!(text.contains(&"x".repeat(65536)), "echo body truncated");
+    assert!(text.ends_with("hi large"), "pipelined response missing");
+
+    // Websocket frame sent in the same write as the upgrade head.
+    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    let mut upgrade = b"GET /ws HTTP/1.1\r\nhost: x\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".to_vec();
+    let payload = b"ping";
+    upgrade.extend_from_slice(&[0x81u8, 0x80 | payload.len() as u8, 0, 0, 0, 0]);
+    upgrade.extend_from_slice(payload);
+    sock.write_all(&upgrade).await?;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        sock.read_exact(&mut byte).await?;
+        head.push(byte[0]);
+    }
+    assert!(String::from_utf8_lossy(&head).contains("101 Switching Protocols"));
+    let mut resp = vec![0u8; 64];
+    let n = sock.read(&mut resp).await?;
+    assert!(n >= 12, "short ws echo: {n} bytes");
+    assert_eq!(&resp[..2], &[0x81, 0x0a]);
+    assert_eq!(&resp[2..12], b"echo: ping");
+
+    Ok(())
 }
 
 #[tokio::test]
@@ -213,7 +396,7 @@ async fn response_framing_handles_empty_and_head_bodies() -> Result<()> {
     reader.read_to_end(&mut bytes).await?;
     assert!(String::from_utf8_lossy(&bytes).contains("content-length: 0\r\n"));
 
-    // HEAD: headers only, no content-length (body would not follow)
+    // HEAD: headers only; content-length is the would-be GET length
     let (mut writer, mut reader) = tokio::io::duplex(512);
     let mut response = Response::new(200).with_bytes("text/plain", b"hello".to_vec());
     http1::write_response(&mut writer, &mut response, true, true).await?;
@@ -221,7 +404,7 @@ async fn response_framing_handles_empty_and_head_bodies() -> Result<()> {
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes).await?;
     let text = String::from_utf8_lossy(&bytes);
-    assert!(!text.contains("content-length"));
+    assert!(text.contains("content-length: 5\r\n"), "{text}");
     assert!(text.ends_with("\r\n\r\n"));
     Ok(())
 }
