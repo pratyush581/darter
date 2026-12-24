@@ -124,6 +124,7 @@ nav:
   - Benchmarks: benchmarks.md
   - API reference: api.md
   - FAQ & migration: faq.md
+  - Coding-agent skill: agent-skill.md
   - DX audit vs Litestar: dx-audit.md
   - Status (honest): status.md
   - Contributing: contributing.md
