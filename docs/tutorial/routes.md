@@ -18,7 +18,8 @@ You write the function; Darter reads its parameters, calls it, and turns its ret
 | Get a query value (`?limit=3`)? | A parameter with a default: `limit: int = 10` |
 | Take a typed payload? | `payload: CreateUser` where `CreateUser` is a dataclass/TypedDict/pydantic/msgspec class — validated, 422 on bad input, handler never runs |
 | Return a typed response? | Annotate `-> UserOut` and return `UserOut(...)` — serialized to JSON, documented in OpenAPI |
-| Read headers/cookies? | Typed injection: `darter.Header()` / `darter.Cookie()` |
+| Read headers/cookies? | Typed injection: `darter.Header()` / `darter.Cookie()` / `darter.Query(alias=...)` |
+| Catch the rest of a path? | Final segment `{file_path:path}` — captures slashes too, may be empty |
 | Return JSON / text / a status code? | Return a response class / `dict` / `str` / `(201, {...})` tuple |
 | Raw request access? | Advanced: take `request` — see [Advanced: the raw request](#advanced-the-raw-request) |
 | Return an error? | `raise darter.NotFound("...")` (or the matching exception) — see [Middleware & errors](middleware-errors.md) |
@@ -96,9 +97,24 @@ url = app.router.url_for("user", user_id=42)   # "/users/42"
 | Option | Default | Meaning |
 |---|---|---|
 | `name` | `None` | Name for `app.router.url_for(name, **params)` |
-| `max_size` | `None` | Per-route body cap, e.g. `"10MB"` (see Uploads) |
+| `max_size` | `None` | Per-route upload cap, e.g. `"10MB"` (see Uploads) |
 | `types` | `None` | Allowed upload types, e.g. `["image/*", ".pdf"]` |
 | `stream_body` | `False` | Stream the body instead of buffering it |
+| `tags` / `summary` | `None` | OpenAPI grouping / one-line summary (see [OpenAPI](openapi.md)) |
+| `status_code` | `None` | Documented status in OpenAPI only — wire status comes from your return, e.g. `return 201, {...}` |
+| `security` | `None` | OpenAPI security requirement for this route (see [Battle-ready](battle-ready.md)) |
+| `timeout` | `None` | Per-route handler timeout, seconds → 504 |
+| `max_body` | `None` | Per-route body cap, e.g. `"1MB"` → 413 |
+
+Paths are literals, whole-segment `{name}` captures, or a final
+catch-all `{name:path}` capturing the remaining path (slashes included,
+possibly empty) — literal and single-segment routes beat a catch-all:
+
+```python
+@app.get("/files/{file_path:path}")
+async def serve(file_path: str):
+    return {"path": file_path}   # GET /files/a/b.txt -> {"path": "a/b.txt"}
+```
 
 Unknown options raise `TypeError` at decoration time, so typos fail loudly at startup.
 
@@ -123,7 +139,10 @@ For full control (status, cookies, headers), build a `Response` yourself
 
 Take a parameter named `request` (or annotated `Request`) only when typed
 parameters aren't enough: raw headers/cookies, unvalidated bodies,
-streaming, middleware state.
+streaming, middleware state. `Response` classmethods include
+`.redirect(url, status=302)` and `.empty()` (204), plus
+`resp.set_cookie(...)` / `resp.delete_cookie(...)` (path/domain must match
+the original cookie to delete it).
 
 | Access | Gives you |
 |---|---|
@@ -143,21 +162,21 @@ async def echo(request):
     return resp
 ```
 
-Parameter conversion supports `int`, `float`, `bool` (`true/1/yes/on/false/0/no/off`) and `str`, including `Optional[X]`. Any other annotation receives the raw string. A required parameter with no path/query/default match replies `400` with `"missing parameter: x"`.
+Parameter conversion supports `int`, `float`, `bool` (`true/1/yes/on/false/0/no/off`) and `str`, including `Optional[X]`. Any other annotation receives the raw string. A required parameter with no path/query/default match replies `422` (problem details, `loc: ["query", "x"]`); a value that fails type conversion (`?q=abc` for `int`) replies `400`. Missing/bad `Header()`/`Cookie()`/`Query()` markers are `422`.
 
 ## Advanced / internals
 
-- Paths are literals or whole-segment `{name}` captures. A literal route beats a parameter route, and the trie backtracks, so `/a/b/c` and `/a/{x}/d` coexist correctly.
+- Paths are literals, whole-segment `{name}` captures, or a final `{name:path}` catch-all. A literal route beats a parameter route, which beats a catch-all, and the trie backtracks, so `/a/b/c` and `/a/{x}/d` coexist correctly.
 - `HEAD` falls back to the `GET` handler with the body suppressed; an explicit `@app.head` wins. Unregistered `OPTIONS` on a known path auto-replies `200` with an `Allow` header.
 - Unknown path → `404`; known path, wrong method → `405` with `Allow`. These are produced before dispatch, so middleware does not run for them.
-- Parameter resolution order is cached per handler: path → `Request` → `DI(...)` marker → provider-by-type → query → default.
+- Parameter resolution order is cached per handler: `BackgroundTasks` → `Header()`/`Cookie()`/`Query()` marker → path → `Request` → `Depends`/`DI(...)` marker → body model → provider-by-type → query → default.
 - Decorators return your function unchanged, so handlers stay plain, testable Python functions and can be stacked.
 
 ## Common mistakes
 
-- **Expecting `{id:int}` converters, wildcards or catch-alls.** They do not exist; conversion comes from the parameter annotation.
+- **Expecting `{id:int}` converters.** They do not exist; conversion comes from the parameter annotation. (Catch-alls do exist: final segment `{name:path}`.)
 - **`methods="GET"`** — a bare string iterates character by character. Always pass a tuple: `methods=("GET",)`.
 - **`app.url_for(...)`** — there is no such method; use `app.router.url_for(...)`.
-- **Writing your own CORS middleware.** CORS is built in: `app.add_cors(allow_origins=[...])` (Phase 4) — see [Battle-ready](battle-ready.md#cors).
+- **Writing your own CORS middleware.** CORS is built in: `app.add_cors(origins=[...])` (Phase 4) — see [Battle-ready](battle-ready.md#cors).
 - **Bad JSON is a `500`, not a `400`.** `request.json()` raises `json.JSONDecodeError`, which is not mapped. Catch it if clients may send invalid JSON.
 - **Multi-value query params** (`?tag=a&tag=b`) collapse to the last value; there is no list form.

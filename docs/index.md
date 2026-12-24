@@ -158,7 +158,7 @@ cookies, streaming — see [Routes](tutorial/routes.md#advanced-the-raw-request)
 
 ## How do I…?
 
-The questions new users actually ask, each answered on one page:
+Every feature in one table: [How do I…? (feature map)](how-do-i.md). The most-asked:
 
 | Question | Page |
 |---|---|
@@ -170,6 +170,7 @@ The questions new users actually ask, each answered on one page:
 | Run a background job / retry a flaky API? | [Background jobs & resilience](tutorial/background-jobs.md) |
 | Resume a dropped chat/stream? | [Websocket resume](tutorial/websockets.md#resume-after-a-drop-the-session-log) / [SSE Last-Event-ID](tutorial/sse.md#resume-with-last-event-id) |
 | Debug with logs / follow one request? | [Logging](tutorial/logging.md) |
+| Accept/return a typed class? | Model parameter + `-> UserOut` — [Depends & validation](tutorial/depends-validation.md#body-model-validation) |
 | Migrate from FastAPI / Litestar? | [FAQ & migration](faq.md) |
 
 ## Pick your path
