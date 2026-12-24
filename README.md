@@ -309,6 +309,20 @@ benchmarks/           measured comparisons + runner
 tests/                pytest suite over real sockets
 ```
 
+## Coding-agent skill
+
+Using Claude Code, Copilot, OpenCode, Hermes, Pi, OpenClaw, or Cursor?
+Install the darter expert skill — build new apps, or migrate
+FastAPI/Litestar/Flask/Starlette to darter without losing features
+(migration ledger + end-to-end verification):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/pratyush581/darter/main/skills/darter/scripts/install-skill.sh | sh
+```
+
+Details and per-agent paths: [docs/agent-skill.md](docs/agent-skill.md)
+· live: https://pratyush581.github.io/darter/agent-skill/
+
 ## Docker
 
 Multi-stage image (maturin wheel build → slim non-root runtime,
