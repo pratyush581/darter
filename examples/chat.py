@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 
 import darter
-from darter import SSEEvent, parse_size, send_file
+from darter import SSEEvent, parse_size
 from darter.files import MultipartParser, UploadGuard
 
 app = darter.App(config={"title": "agent-chat"})

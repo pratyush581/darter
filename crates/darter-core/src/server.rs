@@ -1,6 +1,9 @@
 //! The tokio HTTP/1.1 server: one task per connection, no shared locks.
-//! Callers wanting N workers create N listeners on the same SO_REUSEPORT
-//! port and call `serve` once each; the kernel load-balances accepts.
+//! For multi-worker serving, create one listener per worker with
+//! [`reuseport_listener`] on the same address and call `serve` once per
+//! worker (process or thread); the kernel load-balances accepts via
+//! SO_REUSEPORT. `serve_with_shutdown` stops accepting on a signal future
+//! and lets in-flight connections finish their current request.
 
 use std::collections::HashMap;
 use std::io;
@@ -40,11 +43,43 @@ impl Default for ServerConfig {
     }
 }
 
+/// Bind a TCP listener with SO_REUSEPORT (Unix) so N worker processes /
+/// threads can share one port; the kernel load-balances accepts. On
+/// non-Unix this is a plain bind (second bind will fail with AddrInUse).
+pub fn reuseport_listener(addr: std::net::SocketAddr) -> io::Result<TcpListener> {
+    let socket = if addr.is_ipv6() {
+        tokio::net::TcpSocket::new_v6()?
+    } else {
+        tokio::net::TcpSocket::new_v4()?
+    };
+    socket.set_reuseaddr(true)?;
+    #[cfg(unix)]
+    socket.set_reuseport(true)?;
+    socket.bind(addr)?;
+    socket.listen(4096)
+}
+
 pub async fn serve(
     listener: TcpListener,
     router: Arc<Router>,
     config: ServerConfig,
 ) -> io::Result<()> {
+    serve_with_shutdown(listener, router, config, std::future::pending()).await
+}
+
+/// Like [`serve`], but stops accepting when `shutdown` resolves.
+/// Already-accepted connections keep running to completion of their
+/// current request (their tasks are detached).
+pub async fn serve_with_shutdown<F>(
+    listener: TcpListener,
+    router: Arc<Router>,
+    config: ServerConfig,
+    shutdown: F,
+) -> io::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send,
+{
+    tokio::pin!(shutdown);
     let busy = Arc::new(AtomicUsize::new(0));
     let limits = HeadLimits {
         max_line: 16 * 1024,
@@ -52,7 +87,10 @@ pub async fn serve(
         max_body: config.max_body,
     };
     loop {
-        let (stream, _peer) = listener.accept().await?;
+        let (stream, _peer) = tokio::select! {
+            accepted = listener.accept() => accepted?,
+            _ = &mut shutdown => return Ok(()),
+        };
         let current = busy.load(Ordering::Relaxed);
         let shedding = current as f64 >= config.max_connections as f64 * config.shed_at
             || current >= config.max_connections;
@@ -107,9 +145,10 @@ async fn handle_connection(
         let head_only = head.method.eq_ignore_ascii_case("HEAD");
         let (path, raw_query) = split_target(&head.target);
         let decoded_path = http1::percent_decode(&path);
-        let query = http1::parse_query(&raw_query);
+        // Query parsing is deferred until a handler route matches: the
+        // static fast path and 404/405 never pay for it.
 
-        match router.resolve(&head.method, decoded_path.clone()) {
+        match router.resolve(&head.method, &decoded_path) {
             Resolution::NotFound => {
                 let mut response = Response::new(404).json("{\"error\":\"Not Found\"}");
                 http1::write_response(&mut writer, &mut response, false, head_only).await?;
@@ -129,14 +168,17 @@ async fn handle_connection(
                     return Ok(());
                 }
             }
-            Resolution::MatchWs(ws_handler, params) => {
+            Resolution::MatchWs(route_id, ws_handler, params) => {
                 if !ws::is_upgrade(&head.headers) {
                     let mut response =
                         Response::new(400).json("{\"error\":\"expected websocket upgrade\"}");
                     http1::write_response(&mut writer, &mut response, false, false).await?;
                     return Ok(());
                 }
-                let request = build_request(head, decoded_path, raw_query, query, Vec::new(), params);
+                let query = http1::parse_query(&raw_query);
+                let request = build_request(
+                    head, route_id, decoded_path, raw_query, query, Vec::new(), params,
+                );
                 let (reader, pending) = reader.into_parts();
                 let ws = WebSocket::with_pending(reader, writer, pending);
                 if let Ok(ws) = ws.accept(&request).await {
@@ -144,7 +186,27 @@ async fn handle_connection(
                 }
                 return Ok(());
             }
-            Resolution::Match(handler, params) => {
+            Resolution::Static(_route_id, static_response, _params) => {
+                // Fast path: no handler call, no query parse. A request
+                // body, if any, is drained so keep-alive stays framed.
+                if head
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("expect") && v.eq_ignore_ascii_case("100-continue"))
+                {
+                    writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+                }
+                match timeout(t, http1::read_body(&mut reader, &head, &limits)).await {
+                    Ok(Ok(_drained)) => {}
+                    _ => return Ok(()),
+                }
+                let mut response = static_response.to_response();
+                http1::write_response(&mut writer, &mut response, keep_alive, head_only).await?;
+                if !keep_alive {
+                    return Ok(());
+                }
+            }
+            Resolution::Match(route_id, handler, params) => {
                 if head
                     .headers
                     .iter()
@@ -164,7 +226,9 @@ async fn handle_connection(
                     Ok(Err(_)) => return Ok(()),
                     Ok(Ok(body)) => body,
                 };
-                let request = build_request(head, decoded_path, raw_query, query, body, params);
+                let query = http1::parse_query(&raw_query);
+                let request =
+                    build_request(head, route_id, decoded_path, raw_query, query, body, params);
                 let mut response = handler(request).await;
                 let close_after = matches!(&response.body, crate::types::Body::Stream(_))
                     && !head_only
@@ -180,6 +244,7 @@ async fn handle_connection(
 
 fn build_request(
     head: http1::Head,
+    route_id: usize,
     decoded_path: String,
     raw_query: String,
     query: HashMap<String, String>,
@@ -187,6 +252,7 @@ fn build_request(
     params: Vec<(String, String)>,
 ) -> Request {
     Request {
+        route_id: Some(route_id),
         method: head.method,
         path: decoded_path,
         raw_query,

@@ -89,23 +89,33 @@ def parse_cookies(header: str) -> dict[str, str]:
 
 
 class Request:
-    """One HTTP request. Route params land in `path_params`."""
+    """One HTTP request. Route params land in `path_params`.
+
+    Headers, cookies, query and body are lazy: they are parsed /
+    materialized on first access and cached. On the Rust engine this
+    means a handler that only reads path params never pays to build a
+    Headers object, parse cookies/query, or copy the body out of Rust.
+    """
 
     __slots__ = (
+        "_body",
         "_body_reader",
+        "_body_source",
+        "_cookies",
+        "_headers",
+        "_query",
+        "_raw_headers",
+        "_raw_headers_source",
         "app",
-        "body",
         "client_addr",
-        "cookies",
-        "headers",
         "method",
         "path",
         "path_params",
-        "query",
         "raw_query",
+        "route_id",
         "route_kwargs",
-        "start_time",
         "state",
+        "start_time",
         "version",
     )
 
@@ -114,25 +124,105 @@ class Request:
                  client_addr: tuple[str, int] | None = None) -> None:
         self.method = method.upper()
         self.version = version
-        self.headers = headers
+        self._headers: Headers | None = headers
+        self._raw_headers: list[tuple[str, str]] | None = None
+        self._raw_headers_source: Any = None
         self.client_addr = client_addr
         self.path_params: dict[str, Any] = {}
         self.route_kwargs: dict[str, Any] = {}
+        self.route_id: int | None = None
         self.state: dict[str, Any] = {}
         self.start_time = time.monotonic()
         self._body_reader = body_reader
-        self.body: bytes = body
+        self._body: bytes | None = body
+        self._body_source: Callable[[], bytes] | None = None
+        self._query: dict[str, str] | None = None
+        self._cookies: dict[str, str] | None = None
         self.app: Any = None
 
         path, _, raw_query = target.partition("?")
-        # Normalise e.g. "/a//b" lightly; keep decoding to the router.
         self.path = urllib.parse.unquote(path) or "/"
         self.raw_query = raw_query
-        self.query = {
-            k: v for k, v in urllib.parse.parse_qsl(raw_query, keep_blank_values=True)
-        }
-        cookie_header = headers.get("cookie", "")
-        self.cookies = parse_cookies(cookie_header) if cookie_header else {}
+
+    @classmethod
+    def _from_rust(cls, py_request: Any) -> Request:
+        """Build from the Rust bridge object without re-parsing anything
+        Rust already parsed: path/query/params come over as-is, headers /
+        cookies / body materialize lazily on first access."""
+        self = cls.__new__(cls)
+        self.method = py_request.method
+        self.version = "HTTP/1.1"
+        self._headers = None
+        self._raw_headers = None
+        self.client_addr = None
+        self.path_params = dict(py_request.params)
+        self.route_kwargs = {}
+        self.route_id = py_request.route_id
+        self.state = {}
+        self.start_time = time.monotonic()
+        self._body_reader = None
+        self._body = None
+        # Deferred: accessing py_request.body copies it out of Rust.
+        self._body_source = lambda: bytes(py_request.body)
+        self._query = dict(py_request.query)
+        self._cookies = None
+        self.app = None
+        self.path = py_request.path
+        self.raw_query = py_request.raw_query
+        self._raw_headers_source = py_request
+        return self
+
+    @property
+    def headers(self) -> Headers:
+        if self._headers is None:
+            if self._raw_headers is not None:
+                self._headers = Headers(self._raw_headers)
+            elif self._raw_headers_source is not None:
+                self._headers = Headers(
+                    [(k, v) for k, v in self._raw_headers_source.headers])
+            else:
+                self._headers = Headers()
+        return self._headers
+
+    @headers.setter
+    def headers(self, value: Headers) -> None:
+        self._headers = value
+
+    @property
+    def query(self) -> dict[str, str]:
+        if self._query is None:
+            self._query = {
+                k: v for k, v in urllib.parse.parse_qsl(
+                    self.raw_query, keep_blank_values=True)
+            }
+        return self._query
+
+    @query.setter
+    def query(self, value: dict[str, str]) -> None:
+        self._query = value
+
+    @property
+    def cookies(self) -> dict[str, str]:
+        if self._cookies is None:
+            cookie_header = self.headers.get("cookie", "")
+            self._cookies = parse_cookies(cookie_header) if cookie_header else {}
+        return self._cookies
+
+    @cookies.setter
+    def cookies(self, value: dict[str, str]) -> None:
+        self._cookies = value
+
+    @property
+    def body(self) -> bytes:
+        if self._body is None:
+            self._body = self._body_source() if self._body_source else b""
+            self._body_source = None
+        return self._body
+
+    @body.setter
+    def body(self, value: bytes) -> None:
+        self._body = value
+        self._body_source = None
 
     @property
     def host(self) -> str | None:

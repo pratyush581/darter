@@ -36,7 +36,7 @@ API, everything still runs.
 | DI | type-hint driven; `app.provide(Type, factory, scope="app"|"request"|"transient")`, lazy providers (`DI(T, lazy=True)`), test overrides `app.override(Type, fn)` |
 | Config | `App(config="settings.yaml")` — YAML/TOML/JSON, `DARTER_DB__URL`-style env overrides, typed access (`cfg.db.url`) |
 | Runtime | structured JSON logging per request, `app.spawn(...)` fire-and-forget, `@app.schedule(seconds)` jobs, `retry()` with backoff+jitter, `CircuitBreaker`, pooled `Upstream` client with streaming passthrough, `run_blocking()` off the loop |
-| Scale | one tokio task per connection (no thread-per-connection), per-connection buffers are tiny, tiered load shedding (503 new conns → degraded → minimal), SO_REUSEPORT workers, streamed passthrough end to end |
+| Scale | one tokio task per connection (no thread-per-connection), tiered load shedding, `app.run(workers=N)` SO_REUSEPORT worker processes (both engines), Rust fast-path static routes (`app.health_route()`, `app.static_route(...)`, `@app.static(...)`) served without crossing into Python |
 
 ## Websocket resume, end to end
 
@@ -71,9 +71,12 @@ tests/                pytest suite (real sockets)
 ## Honest state of v0.1
 
 - Rust core: HTTP/1.1 server (buffered bodies, chunked streaming responses),
-  router, websocket framing + flow control, SSE formatting, multipart
-  parsing — all tested. PyO3 bridge is wired end to end; request-body
-  streaming over the bridge and io_uring are next.
+  hash+trie router with route-id dispatch (Python never re-routes),
+  websocket framing + flow control, SSE formatting, multipart parsing,
+  static fast-path routes, SO_REUSEPORT workers — all tested. PyO3 bridge
+  is wired end to end (abi3 wheel); request-body streaming over the
+  bridge and io_uring are next. Full honest accounting: `docs/status.md`;
+  measured numbers: `benchmarks/README.md`.
 - Python engine: fully featured (it is the reference implementation and the
   fallback).
 - The 500K–1M connection numbers need real hardware benches; the
